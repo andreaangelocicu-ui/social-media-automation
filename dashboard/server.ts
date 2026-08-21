@@ -40,9 +40,12 @@ const PLATFORM_META: Record<Platform, { label: string; replyNoun: string; maxCha
 // ── State ────────────────────────────────────────────────────────────────────
 type DraftStatus = 'pending' | 'posting' | 'posted' | 'rejected' | 'failed' | 'deleted'
 interface Draft { id: string; platform: Platform; tweetUrl: string; author: string; tweetText: string; reply: string; status: DraftStatus; createdAt: string; postedAt?: string; error?: string; replyUrl?: string }
-interface ReplyMetrics { likes: number; replies: number; reposts: number; views: number; updatedAt: string }
-interface Metrics { snapshots: { ts: string; platform: Platform; followers: number; following: number }[]; replies: Record<string, ReplyMetrics>; lastRunAt: string | null; intervalHours: number }
-interface Run { id: string; platform: Platform; type: 'scout' | 'post' | 'metrics'; mode: 'manual' | 'auto'; startedAt: string; endedAt?: string; status: 'running' | 'done' | 'failed' | 'stopped'; summary?: string; draftsFound?: number; log: string[]; steps?: number; lastActivityAt?: string }
+interface ReplyMetrics { likes: number; replies: number; reposts: number; views: number; updatedAt: string; hidden?: boolean }
+interface Metrics { snapshots: { ts: string; platform: Platform; followers: number; following: number }[]; replies: Record<string, ReplyMetrics>; lastRunAt: string | null; intervalHours: number; model: string }
+const STATS_DEFAULT_MODEL = 'claude-haiku-4-5'   // counting likes does not need a frontier model
+interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number }
+interface Run { id: string; platform: Platform; type: 'scout' | 'post' | 'metrics'; mode: 'manual' | 'auto'; startedAt: string; endedAt?: string; status: 'running' | 'done' | 'failed' | 'stopped'; summary?: string; draftsFound?: number; log: string[]; steps?: number; lastActivityAt?: string; usage?: Usage; model?: string; costUsd?: number | null }
+interface CostEntry { ts: string; runId: string; platform: Platform; type: Run['type']; model: string; usd: number | null; tokens: number }
 interface PlatformConfig { enabled: boolean; maxReplies: number; prompt: string; sources: { timeline: boolean; keywords: string[]; accounts: string[] } }
 interface State {
   mode: 'manual' | 'auto'
@@ -53,6 +56,7 @@ interface State {
   runs: Run[]
   nextRunAt: string | null
   metrics: Metrics
+  costs: CostEntry[]
 }
 
 const DEFAULT_PROMPTS: Record<Platform, string> = {
@@ -60,13 +64,13 @@ const DEFAULT_PROMPTS: Record<Platform, string> = {
   linkedin: `You are a sharp, likeable professional on LinkedIn. Write comments that add a genuine insight, a concrete example, or a light touch of humour that fits a professional feed — never "Great post!", never corporate fluff, never lecture. Two to four sentences, under 400 characters. No hashtags, no emojis. Match the language of the post.`,
 }
 const defaultPlatform = (p: Platform): PlatformConfig => ({ enabled: p === 'x', maxReplies: 3, prompt: DEFAULT_PROMPTS[p], sources: { timeline: true, keywords: [], accounts: [] } })
-const defaults = (): State => ({ mode: 'manual', intervalMinutes: 60, model: '', platforms: { x: defaultPlatform('x'), linkedin: defaultPlatform('linkedin') }, drafts: [], runs: [], nextRunAt: null, metrics: { snapshots: [], replies: {}, lastRunAt: null, intervalHours: 6 } })
+const defaults = (): State => ({ mode: 'manual', intervalMinutes: 60, model: '', platforms: { x: defaultPlatform('x'), linkedin: defaultPlatform('linkedin') }, drafts: [], runs: [], nextRunAt: null, metrics: { snapshots: [], replies: {}, lastRunAt: null, intervalHours: 24, model: STATS_DEFAULT_MODEL }, costs: [] })
 
 function loadState(): State {
   const s = defaults()
   try {
     const raw = JSON.parse(readFileSync(STATE_PATH, 'utf-8'))
-    Object.assign(s, { mode: raw.mode ?? s.mode, intervalMinutes: raw.intervalMinutes ?? s.intervalMinutes, model: typeof raw.model === 'string' ? raw.model : '', drafts: raw.drafts ?? [], runs: raw.runs ?? [], nextRunAt: raw.nextRunAt ?? null, metrics: { ...s.metrics, ...(raw.metrics ?? {}) } })
+    Object.assign(s, { mode: raw.mode ?? s.mode, intervalMinutes: raw.intervalMinutes ?? s.intervalMinutes, model: typeof raw.model === 'string' ? raw.model : '', drafts: raw.drafts ?? [], runs: raw.runs ?? [], nextRunAt: raw.nextRunAt ?? null, metrics: { ...s.metrics, ...(raw.metrics ?? {}) }, costs: Array.isArray(raw.costs) ? raw.costs : [] })
     for (const p of PLATFORMS) if (raw.platforms?.[p]) s.platforms[p] = { ...s.platforms[p], ...raw.platforms[p], sources: { ...s.platforms[p].sources, ...raw.platforms[p].sources } }
     // migrate from the single-platform (X-only) layout
     if (!raw.platforms && raw.prompt) s.platforms.x = { ...s.platforms.x, prompt: raw.prompt, maxReplies: raw.maxReplies ?? 3, sources: { ...s.platforms.x.sources, ...raw.sources } }
@@ -148,6 +152,34 @@ async function ensureBrowser(p: Platform, run: Run): Promise<boolean> {
   return ok
 }
 
+// ── LLM cost accounting ──────────────────────────────────────────────────────
+// USD per 1M tokens (Anthropic list prices, Jun 2026). Cache reads bill at 0.1× input, cache writes at 1.25×.
+// Unknown models (OpenAI-compatible providers etc.) get tokens counted but no dollar figure.
+const PRICES: [RegExp, { in: number; out: number }][] = [
+  [/fable-5|mythos/, { in: 10, out: 50 }],
+  [/opus-(5|4-8|4-7|4-6)/, { in: 5, out: 25 }],
+  [/sonnet-5/, Date.now() < Date.parse('2026-09-01') ? { in: 2, out: 10 } : { in: 3, out: 15 }],
+  [/sonnet-4/, { in: 3, out: 15 }],
+  [/haiku-4-5/, { in: 1, out: 5 }],
+]
+function costOf(model: string, u: Usage): number | null {
+  const p = PRICES.find(([re]) => re.test(model))?.[1]; if (!p) return null
+  return (u.input * p.in + u.cacheRead * p.in * 0.1 + u.cacheWrite * p.in * 1.25 + u.output * p.out) / 1e6
+}
+function addUsage(run: Run, model: string | undefined, u: any) {
+  if (!u) return
+  const acc = run.usage ?? (run.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
+  acc.input += u.input_tokens || 0; acc.output += u.output_tokens || 0; acc.cacheRead += u.cache_read_input_tokens || 0; acc.cacheWrite += u.cache_creation_input_tokens || 0
+  if (model) run.model = model
+  run.costUsd = run.model ? costOf(run.model, acc) : null
+}
+function recordCost(run: Run) {
+  if (!run.usage) return
+  const u = run.usage
+  state.costs.push({ ts: run.endedAt ?? nowIso(), runId: run.id, platform: run.platform, type: run.type, model: run.model ?? 'unknown', usd: run.costUsd ?? null, tokens: u.input + u.output + u.cacheRead + u.cacheWrite })
+  state.costs.splice(0, Math.max(0, state.costs.length - 5000))
+}
+
 // ── Live activity feed (tails the agent's session transcript) ────────────────
 let tailer: { file: string | null; offset: number; carry: string } = { file: null, offset: 0, carry: '' }
 function describeTool(name: string, input: any): string {
@@ -162,6 +194,25 @@ function describeTool(name: string, input: any): string {
   }
   return `⚙ ${name} ${JSON.stringify(input ?? {}).slice(0, 120)}`
 }
+function ingestTranscriptText(run: Run, chunk: string) {
+  const text = tailer.carry + chunk
+  const lines = text.split('\n'); tailer.carry = lines.pop() ?? ''
+  for (const line of lines) {
+    let o: any; try { o = JSON.parse(line) } catch { continue }
+    const content = o?.message?.content
+    if (o?.type !== 'assistant' || !Array.isArray(content)) continue
+    addUsage(run, o.message?.model, o.message?.usage)
+    for (const b of content) {
+      if (b?.type === 'tool_use') { appendLog(run, describeTool(b.name, b.input)); run.steps = (run.steps ?? 0) + 1 }
+      else if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) appendLog(run, `💬 ${b.text.replace(/\s+/g, ' ').trim().slice(0, 200)}`)
+    }
+    run.lastActivityAt = nowIso()
+  }
+}
+// Final synchronous catch-up when a run ends, so the last usage/tool lines are not lost.
+function drainTranscript(run: Run) {
+  try { if (!tailer.file) return; const st = statSync(tailer.file); if (st.size > tailer.offset) { const fd = Bun.file(tailer.file); const buf = readFileSync(tailer.file); ingestTranscriptText(run, buf.subarray(tailer.offset, st.size).toString('utf-8')); tailer.offset = st.size; void fd } } catch {}
+}
 function pollTranscript() {
   if (!current || !current.proc) return
   const run = current.run
@@ -175,21 +226,8 @@ function pollTranscript() {
     const st = statSync(tailer.file)
     if (st.size <= tailer.offset) return
     const fd = Bun.file(tailer.file).slice(tailer.offset, st.size)
-    fd.text().then(chunk => {
-      tailer.offset = st.size
-      const text = tailer.carry + chunk
-      const lines = text.split('\n'); tailer.carry = lines.pop() ?? ''
-      for (const line of lines) {
-        let o: any; try { o = JSON.parse(line) } catch { continue }
-        const content = o?.message?.content
-        if (o?.type !== 'assistant' || !Array.isArray(content)) continue
-        for (const b of content) {
-          if (b?.type === 'tool_use') { appendLog(run, describeTool(b.name, b.input)); run.steps = (run.steps ?? 0) + 1 }
-          else if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) appendLog(run, `💬 ${b.text.replace(/\s+/g, ' ').trim().slice(0, 200)}`)
-        }
-        run.lastActivityAt = nowIso()
-      }
-    }).catch(() => {})
+    const from = tailer.offset; tailer.offset = st.size
+    fd.text().then(chunk => ingestTranscriptText(run, chunk)).catch(() => { tailer.offset = from })
   } catch {}
 }
 setInterval(pollTranscript, 1500)
@@ -324,11 +362,13 @@ STEP 2 — per-${noun} engagement for these ${posted.length} ${noun}s you posted
 ${list || '(none yet — skip this step)'}
 For each: open the OWN ${noun.toUpperCase()} URL when given; otherwise open the parent post, scroll to find YOUR ${noun} (match the text start) and, if possible, capture its permalink (${replyUrlHint(p)}). Read the counts on YOUR ${noun} — ${p === 'x' ? 'the "N Likes", "N Reply", "N reposts" buttons and the "N Views" link' : 'the reaction count and the reply count shown on the comment'}. Use 0 when a count is not shown.
 
+EFFORT LIMIT: spend at most ~2 minutes per ${noun}. Open the page, wait for it to load, scroll at most 3 times, and check the profile's ${p === 'x' ? '"Replies" tab' : 'recent activity → comments'} once. NEVER intercept network/API responses, read internal JSON, or run scroll experiments. If YOUR ${noun} is simply not visible after that (new accounts often have replies hidden by the platform's quality filter), report {"id":"<id>","status":"hidden"} and move on — that is a valid, expected result, not a failure.
+
 DELETED DETECTION (be strict): report {"id":"<id>","status":"deleted"} ONLY when the page itself shows an explicit removal message — ${p === 'x' ? 'X: "Hmm...this page doesn\'t exist", "This post was deleted by the post author", "This post is unavailable", or an account-suspended/doesn\'t-exist notice' : 'LinkedIn: "This post is no longer available", "This content isn\'t available", "Page not found", or a removed-comment notice'} — and quote that message in a "note" field. If you merely cannot locate your ${noun} in a long thread, the page fails to load, you hit a login wall, or anything else is ambiguous, do NOT mark it deleted — just omit it.
 
 OUTPUT (required): write a JSON file to ${outFile} using Bash:
     cat > "${outFile}" <<'EOF'
-    {"followers":1234,"following":56,"replies":[{"id":"<id from the list>",${fields},"replyUrl":"<permalink or null>"},{"id":"<id>","status":"deleted","note":"<exact message seen>"}]}
+    {"followers":1234,"following":56,"replies":[{"id":"<id from the list>",${fields},"replyUrl":"<permalink or null>"},{"id":"<id>","status":"deleted","note":"<exact message seen>"},{"id":"<id>","status":"hidden"}]}
     EOF
 Write the file even if something failed (use null for unknown numbers). Then finish with a one-line summary.`
 }
@@ -355,8 +395,9 @@ function startRun(platform: Platform, type: Run['type'], buildPrompt: (outFile: 
   const prompt = buildPrompt(outFile)
   const env: Record<string, string> = { ...process.env as Record<string, string>, SKIP_PERMISSIONS: '1', PATH: `${join(homedir(), '.bun/bin')}:${process.env.PATH ?? ''}` }
   // .env never overrides an existing variable (stubs/globals.ts), so an explicit LLM_MODEL here wins.
-  if (state.model) { env.LLM_MODEL = state.model; delete env.ANTHROPIC_MODEL; delete env.OPENAI_MODEL }
-  appendLog(run, `[dashboard] ${type} run on ${platform} · model ${state.model || envDefault.model + ' (.env)'}`)
+  const model = type === 'metrics' ? (state.metrics.model || state.model) : state.model
+  if (model) { env.LLM_MODEL = model; delete env.ANTHROPIC_MODEL; delete env.OPENAI_MODEL }
+  appendLog(run, `[dashboard] ${type} run on ${platform} · model ${model || envDefault.model + ' (.env)'}`)
   const timer = setTimeout(() => { appendLog(run, `[dashboard] run exceeded ${RUN_TIMEOUT_MS / 60000} min — killing`); try { current?.proc?.kill() } catch {} }, RUN_TIMEOUT_MS)
   current = { run, proc: null, outFile, draftId, timer }
   tailer = { file: null, offset: 0, carry: '' }
@@ -379,8 +420,10 @@ function finishRun(code: number) {
   if (!current) return
   const { run, outFile, draftId, timer } = current
   clearTimeout(timer)
+  drainTranscript(run)
   current = null
   run.endedAt = nowIso()
+  recordCost(run)
   let result: any = null
   try { if (existsSync(outFile)) result = JSON.parse(readFileSync(outFile, 'utf-8')) } catch (e) { appendLog(run, `[dashboard] could not parse ${outFile}: ${(e as Error).message}`) }
   const lastWords = run.log.filter(l => !l.startsWith('[dashboard]')).slice(-1)[0]?.replace(/[*_`#]/g, '').slice(0, 200)
@@ -406,21 +449,22 @@ function finishRun(code: number) {
     const followers = num(result?.followers), following = num(result?.following)
     if (followers !== null) state.metrics.snapshots.push({ ts: nowIso(), platform: run.platform, followers, following: following ?? 0 })
     state.metrics.snapshots.splice(0, Math.max(0, state.metrics.snapshots.length - 2000))
-    let updated = 0, removed = 0
+    let updated = 0, removed = 0, hidden = 0
     for (const r of Array.isArray(result?.replies) ? result.replies : []) {
       const d = state.drafts.find(x => x.id === r?.id && x.platform === run.platform); if (!d) continue
+      if (r.status === 'hidden') { state.metrics.replies[d.id] = { ...(state.metrics.replies[d.id] ?? { likes: 0, replies: 0, reposts: 0, views: 0 }), hidden: true, updatedAt: nowIso() }; hidden++; continue }
       if (r.status === 'deleted') {
         if (typeof r.note === 'string' && r.note.trim()) { d.status = 'deleted'; d.error = `removed — ${r.note.trim().slice(0, 160)}`; delete state.metrics.replies[d.id]; removed++; appendLog(run, `[dashboard] ${d.id} marked deleted: ${r.note.trim().slice(0, 120)}`) }
         else appendLog(run, `[dashboard] ${d.id} reported deleted without quoting a message — ignored`)
         continue
       }
-      state.metrics.replies[d.id] = { likes: num(r.likes) ?? 0, replies: num(r.replies) ?? 0, reposts: num(r.reposts) ?? 0, views: num(r.views) ?? 0, updatedAt: nowIso() }
+      state.metrics.replies[d.id] = { likes: num(r.likes) ?? 0, replies: num(r.replies) ?? 0, reposts: num(r.reposts) ?? 0, views: num(r.views) ?? 0, updatedAt: nowIso(), hidden: false }
       if (typeof r.replyUrl === 'string' && /^https?:/.test(r.replyUrl)) d.replyUrl = r.replyUrl
       updated++
     }
     if (result) state.metrics.lastRunAt = nowIso()
     if (run.status === 'running') run.status = result ? 'done' : 'failed'
-    run.summary = !result ? `agent exited (${code}) without writing results${lastWords ? ' — ' + lastWords : ''}` : `${followers !== null ? followers.toLocaleString() + ' followers' : 'followers unknown'} · ${updated} ${PLATFORM_META[run.platform].replyNoun}${updated === 1 ? '' : PLATFORM_META[run.platform].replyNoun === 'reply' ? 'ies' : 's'} measured${removed ? ` · ${removed} removed (deleted on ${PLATFORM_META[run.platform].label})` : ''}`.replace('replyies', 'replies')
+    run.summary = !result ? `agent exited (${code}) without writing results${lastWords ? ' — ' + lastWords : ''}` : `${followers !== null ? followers.toLocaleString() + ' followers' : 'followers unknown'} · ${updated} ${PLATFORM_META[run.platform].replyNoun}${updated === 1 ? '' : PLATFORM_META[run.platform].replyNoun === 'reply' ? 'ies' : 's'} measured${removed ? ` · ${removed} removed (deleted on ${PLATFORM_META[run.platform].label})` : ''}${hidden ? ` · ${hidden} hidden by platform filter` : ''}`.replace('replyies', 'replies')
   } else {
     const d = state.drafts.find(x => x.id === draftId)
     if (d) {
@@ -497,11 +541,11 @@ async function snapshot() {
     mode: state.mode, intervalMinutes: state.intervalMinutes, model: state.model,
     platforms: Object.fromEntries(PLATFORMS.map(p => [p, { ...state.platforms[p], label: PLATFORM_META[p].label, maxChars: PLATFORM_META[p].maxChars, replyNoun: PLATFORM_META[p].replyNoun, homeLabel: PLATFORM_META[p].homeLabel, account: account(p), cdpPort: cdpPort(p), online: online[p] }])),
     nextRunAt: state.nextRunAt,
-    running: current ? { id: current.run.id, platform: current.run.platform, type: current.run.type, startedAt: current.run.startedAt, log: current.run.log.slice(-80), queued: [...scoutQueue, ...metricsQueue], steps: current.run.steps ?? 0, lastActivityAt: current.run.lastActivityAt ?? null, launching: !current.proc } : null,
+    running: current ? { id: current.run.id, platform: current.run.platform, type: current.run.type, startedAt: current.run.startedAt, log: current.run.log.slice(-80), queued: [...scoutQueue, ...metricsQueue], steps: current.run.steps ?? 0, lastActivityAt: current.run.lastActivityAt ?? null, launching: !current.proc, costUsd: current.run.costUsd ?? null, tokens: current.run.usage ? current.run.usage.input + current.run.usage.output + current.run.usage.cacheRead + current.run.usage.cacheWrite : 0 } : null,
     drafts: state.drafts,
     runs: state.runs.slice(0, 20).map(r => ({ ...r, log: undefined })),
     memory: readMemory(),
-    metrics: { lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours },
+    metrics: { lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours, model: state.metrics.model },
     health: { ...envDefault, activeModel: state.model || envDefault.model },
   }
 }
@@ -527,6 +571,7 @@ async function handleAction(req: Request): Promise<Response> {
         const n = Number(body.intervalMinutes); if (Number.isFinite(n) && n >= 5 && n <= 1440) state.intervalMinutes = Math.round(n)
         if (typeof body.model === 'string') state.model = body.model.trim().slice(0, 120)
         const mh = Number(body.metricsIntervalHours); if (Number.isFinite(mh) && mh >= 0 && mh <= 168) state.metrics.intervalHours = mh
+        if (typeof body.metricsModel === 'string') state.metrics.model = body.metricsModel.trim().slice(0, 120)
         if (body.platforms && typeof body.platforms === 'object') {
           for (const p of PLATFORMS) {
             const inc = body.platforms[p]; if (!inc) continue
@@ -577,7 +622,7 @@ async function handleAction(req: Request): Promise<Response> {
 
 function statsPayload() {
   const posted = state.drafts.filter(d => d.status === 'posted').map(d => ({ id: d.id, platform: d.platform, author: d.author, reply: d.reply, tweetText: d.tweetText, tweetUrl: d.tweetUrl, replyUrl: d.replyUrl ?? null, postedAt: d.postedAt ?? d.createdAt, metrics: state.metrics.replies[d.id] ?? null }))
-  return { now: nowIso(), platforms: Object.fromEntries(PLATFORMS.map(p => [p, { label: PLATFORM_META[p].label, replyNoun: PLATFORM_META[p].replyNoun, enabled: state.platforms[p].enabled, account: account(p) }])), snapshots: state.metrics.snapshots, posted, lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours, running: current ? { type: current.run.type, platform: current.run.platform, startedAt: current.run.startedAt, queued: [...metricsQueue] } : null, counts: { drafted: state.drafts.length, rejected: state.drafts.filter(d => d.status === 'rejected').length, failed: state.drafts.filter(d => d.status === 'failed').length, deleted: state.drafts.filter(d => d.status === 'deleted').length } }
+  return { now: nowIso(), platforms: Object.fromEntries(PLATFORMS.map(p => [p, { label: PLATFORM_META[p].label, replyNoun: PLATFORM_META[p].replyNoun, enabled: state.platforms[p].enabled, account: account(p) }])), snapshots: state.metrics.snapshots, posted, costs: state.costs, lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours, model: state.metrics.model || state.model || envDefault.model, running: current ? { type: current.run.type, platform: current.run.platform, startedAt: current.run.startedAt, queued: [...metricsQueue] } : null, counts: { drafted: state.drafts.length, rejected: state.drafts.filter(d => d.status === 'rejected').length, failed: state.drafts.filter(d => d.status === 'failed').length, deleted: state.drafts.filter(d => d.status === 'deleted').length } }
 }
 const INDEX = join(import.meta.dir, 'index.html')
 const STATS = join(import.meta.dir, 'stats.html')

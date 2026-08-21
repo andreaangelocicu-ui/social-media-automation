@@ -17,6 +17,8 @@
   .nav a.active { color:#fff; background:var(--accent) }
   .nav svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
   .spacer { flex:1 }
+  .updated { font-size:13px; color:var(--muted); padding:5px 12px; border:1px solid var(--line); border-radius:8px; background:#0b0d11 }
+  .updated b { color:var(--text); font-weight:600 }
   .muted { color:var(--muted) } .small { font-size:12px }
   button.primary { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 16px; font-weight:600; cursor:pointer }
   button:disabled { opacity:.45; cursor:not-allowed }
@@ -64,7 +66,7 @@
 <header>
   <h1>Reply Bot</h1>
   <nav class="nav"><a href="/" class=""><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Dashboard</a><a href="/stats" class="active"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>Stats</a></nav>
-  <span class="muted small" id="updated"></span>
+  <span class="updated" id="updated"></span>
   <div class="spacer"></div>
   <span class="muted small" id="runState"></span>
   <button class="primary" id="refresh">Refresh stats</button>
@@ -90,6 +92,12 @@
       <div class="chart" id="cEng"></div>
     </section>
   </div>
+
+  <section>
+    <h2>LLM spend per day <span class="legend" id="legCost"></span></h2>
+    <div class="sub">Estimated from token usage at list prices (cache reads 0.1×, cache writes 1.25×). Hover a day for the breakdown by run type.</div>
+    <div class="chart" id="cCost"></div>
+  </section>
 
   <section>
     <h2>All posted replies</h2>
@@ -192,19 +200,53 @@ function barChart(el, rows) {
   }
 }
 
+// ── stacked daily bars: LLM spend ─────────────────────────────────────────
+function costChart(el, costs, plats) {
+  el.innerHTML = ''
+  if (!costs.length) { el.innerHTML = '<div class="empty">No runs recorded yet in this range.</div>'; return }
+  const dayKey = iso => new Date(iso).toISOString().slice(0, 10)
+  const days = {}
+  for (const c of costs) { const k = dayKey(c.ts); days[k] ??= { total: 0, by: {}, types: {} }; days[k].total += c.usd || 0; days[k].by[c.platform] = (days[k].by[c.platform] || 0) + (c.usd || 0); days[k].types[c.type] = (days[k].types[c.type] || 0) + (c.usd || 0) }
+  const keys = Object.keys(days).sort(); const first = new Date(keys[0]), last = new Date(keys[keys.length - 1])
+  const all = []; for (let t = +first; t <= +last; t += 86400000) all.push(new Date(t).toISOString().slice(0, 10))
+  const W = 1000, H = 220, m = { t: 12, r: 16, b: 26, l: 52 }
+  const max = Math.max(0.01, ...all.map(k => days[k]?.total || 0)) * 1.15
+  const bw = (W - m.l - m.r) / all.length, Y = v => m.t + (1 - v / max) * (H - m.t - m.b)
+  const gy = [0, .25, .5, .75, 1].map(f => max * f)
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="LLM spend per day">`
+  svg += gy.map(v => `<line class="gridline" x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}"/>`).join('')
+  svg += `<g class="axis">${gy.map(v => `<text x="${m.l - 8}" y="${Y(v) + 4}" text-anchor="end">$${v.toFixed(v < 1 ? 2 : 0)}</text>`).join('')}</g>`
+  const step = Math.ceil(all.length / 10)
+  all.forEach((k, i) => {
+    const x = m.l + i * bw + bw * 0.15, w = Math.max(2, bw * 0.7); let y = Y(0)
+    if (i % step === 0) svg += `<text class="axis" x="${x + w / 2}" y="${H - 8}" text-anchor="middle" fill="var(--muted)">${dshort(k)}</text>`
+    const dd = days[k]; if (!dd) return
+    for (const p of plats) { const v = dd.by[p] || 0; if (!v) continue; const h = Y(0) - Y(v); y -= h; svg += `<rect x="${x}" y="${y + 1}" width="${w}" height="${Math.max(0, h - 2)}" rx="3" fill="${COLORS[p]}"/>` }
+    svg += `<rect class="hit" data-k="${k}" x="${m.l + i * bw}" y="${m.t}" width="${bw}" height="${H - m.t - m.b}" fill="transparent"/>`
+  })
+  svg += '</svg>'; el.innerHTML = svg
+  const tip = tipFor(el), node = el.querySelector('svg')
+  for (const r of el.querySelectorAll('.hit')) {
+    const dd = days[r.dataset.k]
+    r.addEventListener('mousemove', e => { const b = node.getBoundingClientRect(); tip.show(`<div class="muted">${new Date(r.dataset.k).toLocaleDateString([], { dateStyle: 'medium' })}</div><div><b>$${dd.total.toFixed(2)}</b> total</div>` + Object.entries(dd.types).map(([t, v]) => `<div>${t === 'metrics' ? 'stats' : t} <b>$${v.toFixed(2)}</b></div>`).join('') + Object.entries(dd.by).map(([p, v]) => `<div><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${COLORS[p]};margin-right:6px"></i>${esc(plabel(p))} <b>$${v.toFixed(2)}</b></div>`).join(''), e.clientX - b.left, e.clientY - b.top - 8) })
+    r.addEventListener('mouseleave', () => tip.hide())
+  }
+}
+
 // ── render ────────────────────────────────────────────────────────────────
 function render(d) {
   const plats = Object.keys(d.platforms)
   if ($('#fPlatform').options.length === 1) for (const p of plats) $('#fPlatform').insertAdjacentHTML('beforeend', `<option value="${p}">${esc(d.platforms[p].label)}</option>`)
-  $('#updated').textContent = d.lastRunAt ? `last collected ${ago(d.lastRunAt)}${d.intervalHours ? ` · auto every ${d.intervalHours}h` : ''}` : 'no stats collected yet'
+  $('#updated').innerHTML = d.lastRunAt ? `Last updated <b>${new Date(d.lastRunAt).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</b> <span class="muted">(${ago(d.lastRunAt)}${d.intervalHours ? ` · refreshes every ${d.intervalHours >= 24 && d.intervalHours % 24 === 0 ? (d.intervalHours / 24) + 'd' : d.intervalHours + 'h'} · ${esc(d.model)}` : ' · manual'})</span>` : 'Stats not collected yet'
   $('#runState').textContent = d.running ? (d.running.type === 'metrics' ? `Collecting on ${plabel(d.running.platform)}…${d.running.queued.length ? ' then ' + d.running.queued.map(plabel).join(', ') : ''}` : `Agent busy (${d.running.type} on ${plabel(d.running.platform)})`) : ''
   $('#refresh').disabled = !!d.running
 
   const visible = p => platform === 'all' || p === platform
   const posted = d.posted.filter(x => visible(x.platform) && +new Date(x.postedAt) >= since()).map(x => ({ ...x, eng: eng(x.metrics) }))
-  const measured = posted.filter(x => x.metrics)
+  const measured = posted.filter(x => x.metrics && !x.metrics.hidden)
+  const hiddenN = posted.filter(x => x.metrics?.hidden).length
   const snaps = d.snapshots.filter(s => visible(s.platform) && +new Date(s.ts) >= since())
-  $('#fNote').textContent = `${posted.length} posted · ${measured.length} measured`
+  $('#fNote').textContent = `${posted.length} posted · ${measured.length} measured${hiddenN ? ` · ${hiddenN} hidden` : ''}`
 
   // tiles
   const tiles = []
@@ -217,9 +259,13 @@ function render(d) {
   const sum = k => measured.reduce((a, x) => a + (x.metrics[k] || 0), 0)
   const totalEng = measured.reduce((a, x) => a + x.eng, 0)
   tiles.push(`<div class="tile"><div class="k">Replies posted</div><div class="v">${posted.length}</div><div class="d">${d.counts.rejected} rejected · ${d.counts.failed} failed${d.counts.deleted ? ` · ${d.counts.deleted} deleted on platform` : ''}</div></div>`)
-  tiles.push(`<div class="tile"><div class="k">Likes / reactions</div><div class="v">${fmt(sum('likes'))}</div><div class="d">on ${measured.length} measured</div></div>`)
+  tiles.push(`<div class="tile"><div class="k">Likes / reactions</div><div class="v">${fmt(sum('likes'))}</div><div class="d">on ${measured.length} measured${hiddenN ? ` · ${hiddenN} hidden by platform` : ''}</div></div>`)
   tiles.push(`<div class="tile"><div class="k">Replies / comments</div><div class="v">${fmt(sum('replies'))}</div><div class="d">received</div></div>`)
   if (platform !== 'linkedin') tiles.push(`<div class="tile"><div class="k">Views</div><div class="v">${fmt(sum('views'))}</div><div class="d">${fmt(sum('reposts'))} reposts</div></div>`)
+  const costs = d.costs.filter(c => visible(c.platform) && +new Date(c.ts) >= since())
+  const spend = costs.reduce((a, c) => a + (c.usd || 0), 0), unpriced = costs.filter(c => c.usd == null).length
+  const runsN = costs.length, perReply = posted.length ? spend / posted.length : null
+  tiles.push(`<div class="tile"><div class="k">LLM spend</div><div class="v">$${spend.toFixed(2)}</div><div class="d">${runsN} run${runsN === 1 ? '' : 's'}${perReply != null ? ` · $${perReply.toFixed(2)} per posted reply` : ''}${unpriced ? ` · ${unpriced} unpriced` : ''}</div></div>`)
   tiles.push(`<div class="tile"><div class="k">Avg engagement</div><div class="v">${measured.length ? (totalEng / measured.length).toFixed(1) : '—'}</div><div class="d">per measured reply</div></div>`)
   $('#tiles').innerHTML = tiles.join('')
 
@@ -231,13 +277,15 @@ function render(d) {
   const top = [...measured].sort((a, b) => b.eng - a.eng).slice(0, 12)
   $('#legEng').innerHTML = legend([...new Set(top.map(r => r.platform))])
   barChart($('#cEng'), top)
+  $('#legCost').innerHTML = legend(plats.filter(visible))
+  costChart($('#cCost'), costs, plats.filter(visible))
 
   // table
   const cols = [['platform', 'Platform'], ['reply', 'Reply'], ['eng', 'Engagement', 1], ['likes', platform === 'linkedin' ? 'Reactions' : 'Likes', 1], ['replies', platform === 'linkedin' ? 'Comments' : 'Replies', 1], ['reposts', 'Reposts', 1], ['views', 'Views', 1], ['postedAt', 'Posted', 1]]
   const val = (r, k) => k === 'eng' ? r.eng : ['likes', 'replies', 'reposts', 'views'].includes(k) ? (r.metrics ? r.metrics[k] || 0 : -1) : k === 'postedAt' ? +new Date(r.postedAt) : String(r[k] || '')
   const rows = [...posted].sort((a, b) => { const x = val(a, sortKey), y = val(b, sortKey); return (x > y ? 1 : x < y ? -1 : 0) * sortDir })
   $('#table').innerHTML = `<thead><tr>${cols.map(([k, t, num]) => `<th class="${num ? 'num' : ''} ${sortKey === k ? 'on' : ''}" data-k="${k}">${t}${sortKey === k ? (sortDir < 0 ? ' ↓' : ' ↑') : ''}</th>`).join('')}<th></th></tr></thead><tbody>` +
-    (rows.length ? rows.map(r => `<tr><td><span class="badge ${r.platform}">${esc(plabel(r.platform))}</span></td><td><div class="reply">${esc(r.reply)}</div><div class="to">to ${esc(r.author)}${r.tweetText ? ' — “' + esc(r.tweetText.slice(0, 90)) + (r.tweetText.length > 90 ? '…' : '') + '”' : ''}</div></td><td class="num"><b>${r.metrics ? r.eng : '—'}</b></td><td class="num">${r.metrics ? fmt(r.metrics.likes) : '—'}</td><td class="num">${r.metrics ? fmt(r.metrics.replies) : '—'}</td><td class="num">${r.metrics && r.platform === 'x' ? fmt(r.metrics.reposts) : '—'}</td><td class="num">${r.metrics && r.platform === 'x' ? fmt(r.metrics.views) : '—'}</td><td class="num muted">${dshort(r.postedAt)}</td><td><a href="${esc(r.replyUrl || r.tweetUrl)}" target="_blank" rel="noopener">↗</a></td></tr>`).join('') : `<tr><td colspan="9" class="empty">Nothing posted in this range.</td></tr>`) + '</tbody>'
+    (rows.length ? rows.map(r => `<tr><td><span class="badge ${r.platform}">${esc(plabel(r.platform))}</span></td><td><div class="reply">${esc(r.reply)}</div><div class="to">to ${esc(r.author)}${r.tweetText ? ' — “' + esc(r.tweetText.slice(0, 90)) + (r.tweetText.length > 90 ? '…' : '') + '”' : ''}</div></td><td class="num">${r.metrics?.hidden ? '<span class="badge" title="Not visible on the platform — likely filtered for a new account">hidden</span>' : `<b>${r.metrics ? r.eng : '—'}</b>`}</td><td class="num">${r.metrics ? fmt(r.metrics.likes) : '—'}</td><td class="num">${r.metrics ? fmt(r.metrics.replies) : '—'}</td><td class="num">${r.metrics && r.platform === 'x' ? fmt(r.metrics.reposts) : '—'}</td><td class="num">${r.metrics && r.platform === 'x' ? fmt(r.metrics.views) : '—'}</td><td class="num muted">${dshort(r.postedAt)}</td><td><a href="${esc(r.replyUrl || r.tweetUrl)}" target="_blank" rel="noopener">↗</a></td></tr>`).join('') : `<tr><td colspan="9" class="empty">Nothing posted in this range.</td></tr>`) + '</tbody>'
 }
 
 async function refresh() {

@@ -142,8 +142,10 @@
       <label>Auto interval (minutes)</label>
       <div class="row"><input type="number" id="interval" min="5" max="1440" step="5"></div>
       <div class="hint">In Auto mode every enabled platform is swept, one after another, on this interval.</div>
-      <label>Stats refresh (hours, 0 = manual only)</label>
-      <div class="row"><input type="number" id="metricsInterval" min="0" max="168" step="1"></div>
+      <div class="row" style="margin-top:12px">
+        <div><label style="margin-top:0">Stats refresh (hours, 0 = manual)</label><input type="number" id="metricsInterval" min="0" max="168" step="1"></div>
+        <div style="flex:1"><label style="margin-top:0">Stats model</label><select id="metricsModel"></select></div>
+      </div>
       <div class="hint">A read-only run that collects follower counts and engagement on your posted replies for the <a href="/stats" style="color:var(--accent)">Stats page</a>.</div>
       <div class="row" style="margin-top:16px"><button class="primary" id="save">Save settings</button><span class="muted" id="saveState"></span></div>
     </section>
@@ -157,6 +159,7 @@
 
 <script>
 const $ = s => document.querySelector(s)
+const MODELS = { anthropic: ['claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-4-6', 'claude-haiku-4-5'], openai: ['gpt-5.5', 'gpt-5-mini', 'gpt-4.1'], deepseek: ['deepseek-chat', 'deepseek-reasoner'] }
 let data = null, dirty = false, editing = new Set(), tab = 'x'
 let form = {}   // local copy of platform settings while editing: { x: {...}, linkedin: {...} }
 
@@ -180,7 +183,10 @@ function loadForm(d) {
   form = {}
   for (const p in d.platforms) { const c = d.platforms[p]; form[p] = { maxReplies: c.maxReplies, prompt: c.prompt, sources: { ...c.sources, keywords: [...c.sources.keywords], accounts: [...c.sources.accounts] } } }
   $('#interval').value = d.intervalMinutes
-  $('#metricsInterval').value = d.metrics?.intervalHours ?? 6
+  $('#metricsInterval').value = d.metrics?.intervalHours ?? 24
+  { const sel = $('#metricsModel'), list = MODELS[d.health.provider] || [], cur = d.metrics?.model || ''
+    const opts = [['', `Same as main (${d.model || d.health.model})`], ...list.map(m => [m, m])]; if (cur && !list.includes(cur)) opts.push([cur, cur])
+    sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join(''); sel.value = cur }
   renderModel(d)
   showTab(tab)
 }
@@ -202,7 +208,7 @@ function readTab() {
 }
 function markDirty() { dirty = true; readTab(); $('#saveState').textContent = 'Unsaved changes' }
 for (const id of ['#prompt', '#maxReplies', '#srcTimeline', '#srcKeywords', '#srcAccounts', '#interval', '#metricsInterval']) $(id).addEventListener('input', markDirty)
-const MODELS = { anthropic: ['claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001'], openai: ['gpt-5.5', 'gpt-5-mini', 'gpt-4.1'], deepseek: ['deepseek-chat', 'deepseek-reasoner'] }
+$('#metricsModel').addEventListener('change', markDirty)
 function renderModel(d) {
   const sel = $('#model'); if (document.activeElement === sel) return
   const h = d.health, list = MODELS[h.provider] || []
@@ -219,7 +225,7 @@ $('#model').addEventListener('change', () => {
   act('save-settings', { model: v }).then(() => toast(v ? `Model set to ${v}` : 'Using .env model')).catch(e => toast(e.message, true))
 })
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (!b) return; readTab(); showTab(b.dataset.tab) })
-$('#save').onclick = () => { readTab(); act('save-settings', { intervalMinutes: +$('#interval').value, metricsIntervalHours: +$('#metricsInterval').value, platforms: form }).then(() => { dirty = false; $('#saveState').textContent = 'Saved'; setTimeout(() => $('#saveState').textContent = '', 1500) }).catch(e => toast(e.message, true)) }
+$('#save').onclick = () => { readTab(); act('save-settings', { intervalMinutes: +$('#interval').value, metricsIntervalHours: +$('#metricsInterval').value, metricsModel: $('#metricsModel').value, platforms: form }).then(() => { dirty = false; $('#saveState').textContent = 'Saved'; setTimeout(() => $('#saveState').textContent = '', 1500) }).catch(e => toast(e.message, true)) }
 const pickSaving = new Set()
 $('#picks').addEventListener('change', e => {
   const cb = e.target; if (cb.type !== 'checkbox') return
@@ -252,7 +258,7 @@ function render(d) {
   const verb = running ? (running.type === 'post' ? 'Posting approved reply' : d.mode === 'auto' ? 'Scouting & posting' : 'Scouting & drafting') : ''
   $('#statusText').textContent = running ? `${running.type === 'metrics' ? 'Collecting stats' : verb} on ${plabel(running.platform)}…${running.queued.length ? ' then ' + running.queued.map(plabel).join(', ') : ''}` : 'Idle'
   $('#elapsed').textContent = running ? '' : (d.runs[0] ? `last run ${ago(d.runs[0].startedAt)} · ${plabel(d.runs[0].platform)}: ${d.runs[0].summary || d.runs[0].status}` : '')
-  $('#runmeta').innerHTML = running ? `<span>elapsed <b id="clock">${mmss(running.startedAt)}</b></span><span>steps <b>${running.steps}</b></span><span>last activity <b id="lastAct">${running.lastActivityAt ? ago(running.lastActivityAt) : (running.launching ? 'starting browser' : 'waiting for agent')}</b></span>` : ''
+  $('#runmeta').innerHTML = running ? `<span>elapsed <b id="clock">${mmss(running.startedAt)}</b></span><span>steps <b>${running.steps}</b></span><span>spend <b>${running.costUsd != null ? '$' + running.costUsd.toFixed(2) : (running.tokens ? (running.tokens / 1000 | 0) + 'k tok' : '—')}</b></span><span>last activity <b id="lastAct">${running.lastActivityAt ? ago(running.lastActivityAt) : (running.launching ? 'starting browser' : 'waiting for agent')}</b></span>` : ''
   if (running) { const el = $('#log'); const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30; const lines = running.log; el.innerHTML = lines.length ? lines.map((l, i) => `<span class="${i === lines.length - 1 ? 'cur' : ''}">${esc(l)}</span>`).join('\n') : (running.launching ? 'Starting the browser…' : 'Agent is starting up — its browser commands will stream here.'); if (atBottom) el.scrollTop = el.scrollHeight }
   else if (!$('#log').dataset.keep) $('#log').textContent = d.runs[0]?.summary ? `Last run (${plabel(d.runs[0].platform)}): ${d.runs[0].summary}\nClick a run on the right to see its full log.` : 'Nothing running. Press “Run now” to scout posts and draft replies.'
 
@@ -283,7 +289,7 @@ function render(d) {
   const hist = d.drafts.filter(x => x.status === 'posted' || x.status === 'rejected').slice(0, 40)
   $('#history').innerHTML = hist.length ? hist.map(x => `<div class="hist"><time>${ago(x.postedAt || x.createdAt)}</time><span class="st ${x.status === 'posted' ? 'done' : ''}">${x.status}</span><span><span class="badge ${x.platform}">${esc(plabel(x.platform))}</span> ${esc(x.author)} — <em>${esc(x.reply)}</em> <a class="muted" href="${esc(x.tweetUrl)}" target="_blank" rel="noopener">↗</a></span></div>`).join('') : '<div class="empty">Nothing posted yet.</div>'
 
-  $('#runs').innerHTML = d.runs.length ? d.runs.map(r => `<div class="hist" style="cursor:pointer" data-run="${r.id}"><time>${hm(r.startedAt)}</time><span class="st ${r.status}">${r.status}</span><span><span class="badge ${r.platform}">${esc(plabel(r.platform))}</span> ${r.type === 'post' ? 'post' : r.type === 'metrics' ? 'stats' : r.mode}: ${esc(r.summary || '…')}</span></div>`).join('') : '<div class="empty">No runs yet.</div>'
+  $('#runs').innerHTML = d.runs.length ? d.runs.map(r => `<div class="hist" style="cursor:pointer" data-run="${r.id}"><time>${hm(r.startedAt)}</time><span class="st ${r.status}">${r.status}</span><span><span class="badge ${r.platform}">${esc(plabel(r.platform))}</span> ${r.type === 'post' ? 'post' : r.type === 'metrics' ? 'stats' : r.mode}: ${esc(r.summary || '…')}${r.costUsd != null ? ` <span class="muted">· $${r.costUsd.toFixed(2)}</span>` : ''}</span></div>`).join('') : '<div class="empty">No runs yet.</div>'
 
   if (!memDirty && document.activeElement !== $('#memory')) $('#memory').value = d.memory || ''
   if (!dirty) loadForm(d)
