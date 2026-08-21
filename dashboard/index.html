@@ -1,16 +1,322 @@
-<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Social Control Room</title><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/monitor.css"><link rel="stylesheet" href="/settings.css"></head>
-<body><main class="shell">
-<header><div><p class="eyebrow"><i></i> LOCAL CONTROL ROOM</p><h1>Social automation,<br><em>under your control.</em></h1></div><div class="actions"><span id="clock">—</span><button class="secondary" id="browserButton">Start browser</button><button class="danger" id="blockButton">Emergency block</button></div></header>
-<section class="status"><div><span>Agent</span><strong id="agentStatus">Checking…</strong></div><div><span>Model</span><strong id="modelStatus">—</strong></div><div><span>Browser</span><strong id="browserStatus">—</strong></div><div><span>Safety</span><strong id="safetyStatus">—</strong></div></section>
-<section class="now"><div class="now-pulse"><i></i><span id="activityFreshness">Watching for agents</span></div><div class="now-copy"><b id="latestStepTitle">No active step</b><p id="currentTask">The dashboard is monitoring LocoAgent continuously.</p></div><div class="now-meta"><span>LAST ACTIVITY</span><strong id="lastActivity">—</strong></div></section>
-<section class="stats"><article><span>Actions today</span><strong id="operations24h">0</strong><small id="successSummary">No activity yet</small></article><article><span>Success rate</span><strong id="successRate">0%</strong><small>Last 24 hours</small></article><article><span>All-time actions</span><strong id="totalOperations">0</strong><small>Operation log</small></article><article><span>Active workflows</span><strong id="activeWorkflows">0</strong><small id="workflowSummary">Everything is quiet</small></article></section>
-<section class="grid"><article class="panel feed-panel"><div class="panel-head"><div><b>LIVE FEED</b><h2>What’s happening</h2></div><nav><button class="filter active" data-filter="all">All</button><button class="filter" data-filter="agent">Comments</button><button class="filter" data-filter="tool">Tools</button></nav></div><div class="live-plan"><div class="live-plan-head"><span>EXECUTION PLAN</span><strong id="planProgress">Waiting</strong></div><div id="livePlan"><p class="empty">The agent’s step-by-step plan will appear here.</p></div></div><div id="eventFeed" class="feed"><p class="empty">Waiting for activity…</p></div></article>
-<aside><article class="panel command"><b>NEW TASK</b><h2>Tell the agent what to do</h2><textarea id="taskInput" rows="5" placeholder="Example: Review my X timeline and draft three replies. Do not publish anything."></textarea><div class="command-buttons"><button class="primary" id="runButton">Run task</button><button class="secondary" id="stopButton">Stop</button></div><p class="hint">Everything launched here appears in the live feed.</p></article>
-<article class="panel"><b>AUTOMATIONS</b><h2>Workflows</h2><div id="workflowList" class="list"><p class="empty">Loading…</p></div></article>
-<article class="panel"><b>RECENT</b><h2>Recorded actions</h2><div id="operationList" class="list"><p class="empty">No actions recorded.</p></div></article></aside></section>
-<section class="panel settings-panel"><div class="settings-head"><div><b>STRATEGY SETTINGS</b><h2>Who we target and how we show up</h2><p>Changes apply to the next agent run and override conflicting older instructions.</p></div><div class="settings-actions"><button class="secondary" type="button" id="resetSettings">Reset defaults</button><button class="primary" type="submit" form="settingsForm">Save settings</button></div></div>
-<form id="settingsForm"><fieldset><legend>Ideal customer profile</legend><label>Target roles<textarea name="icpRoles" rows="3"></textarea></label><label>Company profile<textarea name="icpCompanies" rows="3"></textarea></label><label>Priority pains<textarea name="icpPains" rows="4"></textarea></label><label>Exclude these audiences<textarea name="excludedAudiences" rows="3"></textarea></label></fieldset>
-<fieldset><legend>Posting strategy</legend><label>Topics and angles<textarea name="postTopics" rows="4"></textarea></label><label>Voice and tone<textarea name="postTone" rows="3"></textarea></label><label>CTA approach<textarea name="ctaStyle" rows="3"></textarea></label><label>Claims we must never make<textarea name="prohibitedClaims" rows="3"></textarea></label></fieldset>
-<fieldset><legend>Commenting approach</legend><label>How comments should add value<textarea name="commentApproach" rows="4"></textarea></label><label>Comment tone<textarea name="commentTone" rows="3"></textarea></label><label>Promotion level<select name="promotionLevel"><option value="none">No promotion</option><option value="subtle">Subtle, only when natural</option><option value="direct">Direct product mention</option></select></label><label>Hard commenting rules<textarea name="commentRules" rows="3"></textarea></label></fieldset>
-<fieldset class="execution"><legend>Publishing and limits</legend><label>Publishing mode<select name="approvalMode"><option value="draft_only">Draft only — never publish</option><option value="approval_required">Ask for approval before publishing</option><option value="auto_post">Auto-post within limits</option></select></label><div class="number-grid"><label>X replies / session<input name="xLimit" type="number" min="0" max="100"></label><label>LinkedIn / session<input name="linkedinLimit" type="number" min="0" max="100"></label><label>Minimum engagement<input name="minEngagement" type="number" min="0"></label><label>Lookback days<input name="lookbackDays" type="number" min="0" max="90"></label></div><p class="mode-note" id="modeNote">Approval is required before anything is published.</p></fieldset></form></section>
-</main><div id="toast" class="toast"></div><script src="/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reply Bot</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e7e9ee; --muted:#8b93a7; --accent:#4f8cff; --ok:#3ecf8e; --warn:#f5b544; --bad:#ff5c5c; --mono:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif }
+  header { display:flex; align-items:center; gap:18px; padding:14px 22px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:2; flex-wrap:wrap }
+  h1 { font-size:16px; margin:0; letter-spacing:.2px }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--muted); margin-right:6px; vertical-align:1px }
+  .dot.on { background:var(--ok) } .dot.bad { background:var(--bad) } .dot.warn { background:var(--warn) }
+  .dot.live { background:var(--warn); animation:pulse 1.2s ease-in-out infinite }
+  @keyframes pulse { 0%,100% { box-shadow:0 0 0 0 rgba(245,181,68,.55) } 50% { box-shadow:0 0 0 7px rgba(245,181,68,0) } }
+  .bar { height:3px; border-radius:2px; background:var(--line); overflow:hidden; margin:10px 0 8px; display:none }
+  .bar.on { display:block }
+  .bar i { display:block; height:100%; width:35%; background:linear-gradient(90deg,transparent,var(--accent),transparent); animation:slide 1.4s linear infinite }
+  @keyframes slide { from { transform:translateX(-100%) } to { transform:translateX(300%) } }
+  .runmeta { display:flex; gap:14px; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
+  .runmeta b { color:var(--text); font-weight:600 }
+  pre.log .cur { color:var(--text) }
+  .health { color:var(--muted); font-size:13px; display:flex; gap:14px; flex-wrap:wrap }
+  .spacer { flex:1 }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden }
+  .seg button { background:transparent; color:var(--muted); border:0; padding:7px 16px; cursor:pointer; font-weight:600 }
+  .seg button.active { background:var(--accent); color:#fff }
+  .tabs { display:flex; gap:4px; margin-bottom:12px }
+  .tabs button { background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; font-weight:600 }
+  .tabs button.active { color:var(--text); border-color:var(--accent); background:#1b2233 }
+  .tabs button .dot { margin-right:8px }
+  button.primary { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 16px; font-weight:600; cursor:pointer }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 14px; cursor:pointer }
+  button.danger { background:transparent; color:var(--bad); border:1px solid var(--bad); border-radius:8px; padding:7px 14px; cursor:pointer }
+  button:disabled { opacity:.45; cursor:not-allowed }
+  main { display:grid; grid-template-columns: minmax(0,1fr) 400px; gap:18px; padding:18px 22px; max-width:1400px; margin:0 auto }
+  @media (max-width:980px){ main { grid-template-columns:1fr } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-bottom:18px }
+  section h2 { font-size:12px; text-transform:uppercase; letter-spacing:.8px; color:var(--muted); margin:0 0 12px; display:flex; align-items:center; gap:10px }
+  .muted { color:var(--muted) }
+  pre.log { background:#0b0d11; border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin:0; font:12px/1.5 var(--mono); max-height:260px; overflow:auto; white-space:pre-wrap; word-break:break-word; color:#b9c0d0 }
+  .draft { border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:10px; background:#12151b }
+  .draft .meta { display:flex; gap:10px; align-items:center; font-size:12px; color:var(--muted); margin-bottom:6px; flex-wrap:wrap }
+  .draft .meta a { color:var(--accent); text-decoration:none }
+  .draft .tweet { color:#c9ceda; font-size:13px; margin-bottom:8px; white-space:pre-wrap }
+  .draft textarea { width:100%; background:#0b0d11; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; resize:vertical; min-height:56px }
+  .draft .actions { display:flex; gap:8px; margin-top:8px; align-items:center }
+  .count { font-size:12px; color:var(--muted); margin-left:auto }
+  .count.over { color:var(--bad) }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); text-transform:uppercase; letter-spacing:.5px }
+  .badge.posted { color:var(--ok); border-color:var(--ok) } .badge.failed { color:var(--bad); border-color:var(--bad) } .badge.posting { color:var(--warn); border-color:var(--warn) }
+  .badge.x { color:#fff; border-color:#555 } .badge.linkedin { color:#7ab8ff; border-color:#2a5d9a }
+  label { display:block; font-size:12px; color:var(--muted); margin:12px 0 4px }
+  select { width:100%; background:#0b0d11; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit }
+  input[type=text], input[type=number], textarea.prompt { width:100%; background:#0b0d11; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit }
+  textarea.prompt { min-height:170px; resize:vertical; line-height:1.5 }
+  .row { display:flex; gap:10px; align-items:center }
+  .row input[type=number] { width:90px }
+  .check { display:flex; align-items:center; gap:8px; margin-top:12px; cursor:pointer; font-size:14px; color:var(--text) }
+  .hist { display:flex; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; align-items:baseline }
+  .hist:last-child { border:0 }
+  .hist time { color:var(--muted); font-size:12px; min-width:58px }
+  .hist .st { min-width:56px; font-size:12px; text-transform:uppercase; letter-spacing:.5px }
+  .st.done { color:var(--ok) } .st.failed, .st.stopped { color:var(--bad) } .st.running { color:var(--warn) }
+  .empty { color:var(--muted); font-size:13px; padding:14px 0; text-align:center }
+  #toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#222838; color:#fff; padding:10px 16px; border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; border:1px solid var(--line) }
+  #toast.show { opacity:1 } #toast.bad { background:#3a1b1b; border-color:var(--bad) }
+  .next { font-size:13px; color:var(--muted) }
+  .picks { display:inline-flex; gap:4px; border:1px solid var(--line); border-radius:8px; padding:2px 4px }
+  .picks label { display:inline-flex; align-items:center; gap:6px; margin:0; padding:4px 10px; border-radius:6px; font-size:13px; color:var(--muted); cursor:pointer; user-select:none }
+  .picks label.on { color:var(--text); background:#1b2233 }
+  .picks input { accent-color:var(--accent); margin:0 }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px }
+  .nav { display:inline-flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0b0d11 }
+  .nav a { display:inline-flex; align-items:center; gap:7px; padding:7px 14px; color:var(--muted); text-decoration:none; font-weight:600; font-size:13px; transition:background .15s,color .15s }
+  .nav a:hover { color:var(--text); background:#1b2233 }
+  .nav a.active { color:#fff; background:var(--accent) }
+  .nav svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+  .hint code { font-family:var(--mono); background:#0b0d11; padding:1px 5px; border-radius:4px }
+</style>
+</head>
+<body>
+<header>
+  <h1>Reply Bot</h1>
+  <nav class="nav"><a href="/" class="active"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Dashboard</a><a href="/stats" class=""><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>Stats</a></nav>
+  <div class="health" id="health"></div>
+  <div class="spacer"></div>
+  <span class="next" id="next"></span>
+  <div class="seg"><button id="mManual">Manual</button><button id="mAuto">Auto</button></div>
+  <span class="picks" id="picks"></span>
+  <button class="primary" id="runNow">Run now</button>
+  <button class="danger" id="stop" disabled>Stop</button>
+</header>
+
+<main>
+  <div>
+    <section>
+      <h2><span id="statusDot" class="dot"></span><span id="statusText">Idle</span><span class="spacer"></span><span class="runmeta" id="runmeta"></span><span class="muted" id="elapsed"></span></h2>
+      <div class="bar" id="bar"><i></i></div>
+      <pre class="log" id="log">Nothing running. Press “Run now” to scout posts and draft replies.</pre>
+    </section>
+
+    <section>
+      <h2>Review queue <span class="badge" id="queueCount">0</span><span class="spacer"></span><span class="muted" id="queueHint"></span></h2>
+      <div id="queue"></div>
+    </section>
+
+    <section>
+      <h2>Memory <span class="spacer"></span><span class="muted" id="memState"></span><button class="ghost" id="memSave" style="padding:4px 10px;font-size:12px">Save memory</button></h2>
+      <div class="hint" style="margin:0 0 8px">Read by the agent before every run; the agent appends dated notes under <code>## Agent notes</code> after each run. Lives in <code>persona/memory.md</code>.</div>
+      <textarea class="prompt" id="memory" style="min-height:200px;font-family:var(--mono);font-size:12px" spellcheck="false"></textarea>
+    </section>
+
+    <section>
+      <h2>Posted &amp; history</h2>
+      <div id="history"></div>
+    </section>
+  </div>
+
+  <aside>
+    <section>
+      <h2>Platforms</h2>
+      <div class="tabs" id="tabs"></div>
+      <div class="hint" id="pHint" style="margin-top:0"></div>
+      <label>Reply prompt</label>
+      <textarea class="prompt" id="prompt" spellcheck="true"></textarea>
+      <div class="row" style="margin-top:10px">
+        <div><label style="margin-top:0">Replies per run</label><input type="number" id="maxReplies" min="1" max="20"></div>
+      </div>
+      <label class="check"><input type="checkbox" id="srcTimeline"> <span id="srcTimelineLabel">Home feed</span></label>
+      <label>Keywords / topics <span class="muted">(comma separated)</span></label>
+      <input type="text" id="srcKeywords" placeholder="ai agents, startups, …">
+      <label>Accounts to watch <span class="muted" id="acctHint">(comma separated handles)</span></label>
+      <input type="text" id="srcAccounts" placeholder="@someone, @someoneelse">
+    </section>
+    <section>
+      <h2>Model &amp; schedule</h2>
+      <label style="margin-top:0">Model <span class="muted">(applies immediately to the next run)</span></label>
+      <select id="model"></select>
+      <div class="hint" id="modelHint"></div>
+      <label>Auto interval (minutes)</label>
+      <div class="row"><input type="number" id="interval" min="5" max="1440" step="5"></div>
+      <div class="hint">In Auto mode every enabled platform is swept, one after another, on this interval.</div>
+      <label>Stats refresh (hours, 0 = manual only)</label>
+      <div class="row"><input type="number" id="metricsInterval" min="0" max="168" step="1"></div>
+      <div class="hint">A read-only run that collects follower counts and engagement on your posted replies for the <a href="/stats" style="color:var(--accent)">Stats page</a>.</div>
+      <div class="row" style="margin-top:16px"><button class="primary" id="save">Save settings</button><span class="muted" id="saveState"></span></div>
+    </section>
+    <section>
+      <h2>Recent runs</h2>
+      <div id="runs"></div>
+    </section>
+  </aside>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s)
+let data = null, dirty = false, editing = new Set(), tab = 'x'
+let form = {}   // local copy of platform settings while editing: { x: {...}, linkedin: {...} }
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const mmss = iso => { const s = Math.max(0, (Date.now() - new Date(iso)) / 1000) | 0; return `${String(s / 60 | 0).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` }
+setInterval(() => { const r = data?.running; if (!r) return; const c = document.getElementById('clock'); if (c) c.textContent = mmss(r.startedAt); const l = document.getElementById('lastAct'); if (l && r.lastActivityAt) l.textContent = ago(r.lastActivityAt) }, 1000)
+const ago = iso => { const s = Math.max(0, (Date.now() - new Date(iso)) / 1000); return s < 60 ? `${s|0}s ago` : s < 3600 ? `${s/60|0}m ago` : s < 86400 ? `${s/3600|0}h ago` : `${s/86400|0}d ago` }
+const hm = iso => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const plabel = p => data?.platforms[p]?.label || p
+function toast(msg, bad) { const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : ''); setTimeout(() => t.className = '', 2600) }
+
+async function act(action, payload = {}) {
+  const r = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...payload }) })
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok || !j.ok) throw new Error(j.error || 'Request failed')
+  await refresh(); return j
+}
+
+// ── settings form (per-platform tabs) ──────────────────────────────────────
+function loadForm(d) {
+  form = {}
+  for (const p in d.platforms) { const c = d.platforms[p]; form[p] = { maxReplies: c.maxReplies, prompt: c.prompt, sources: { ...c.sources, keywords: [...c.sources.keywords], accounts: [...c.sources.accounts] } } }
+  $('#interval').value = d.intervalMinutes
+  $('#metricsInterval').value = d.metrics?.intervalHours ?? 6
+  renderModel(d)
+  showTab(tab)
+}
+function showTab(p) {
+  tab = p; const f = form[p]; const meta = data.platforms[p]; if (!f) return
+  for (const b of $('#tabs').children) b.classList.toggle('active', b.dataset.tab === p)
+  $('#pHint').innerHTML = meta.online ? `Browser connected on port ${meta.cdpPort}${meta.account ? ' · account ' + esc(meta.account) : ''}` : `Browser offline — run <code>bun run setup-chrome --target ${p}</code> and log into ${esc(meta.label)} in that window`
+  $('#prompt').value = f.prompt; $('#maxReplies').value = f.maxReplies
+  $('#srcTimeline').checked = f.sources.timeline; $('#srcTimelineLabel').textContent = meta.homeLabel
+  $('#srcKeywords').value = f.sources.keywords.join(', ')
+  $('#srcAccounts').value = f.sources.accounts.map(a => p === 'x' ? '@' + a : a).join(', ')
+  $('#srcAccounts').placeholder = p === 'x' ? '@someone, @someoneelse' : 'linkedin profile handles, e.g. satyanadella'
+  $('#acctHint').textContent = p === 'x' ? '(comma separated handles)' : '(the part after linkedin.com/in/)'
+}
+function readTab() {
+  const f = form[tab]; if (!f) return
+  f.prompt = $('#prompt').value; f.maxReplies = +$('#maxReplies').value
+  f.sources = { timeline: $('#srcTimeline').checked, keywords: $('#srcKeywords').value.split(',').map(s => s.trim()).filter(Boolean), accounts: $('#srcAccounts').value.split(',').map(s => s.trim()).filter(Boolean) }
+}
+function markDirty() { dirty = true; readTab(); $('#saveState').textContent = 'Unsaved changes' }
+for (const id of ['#prompt', '#maxReplies', '#srcTimeline', '#srcKeywords', '#srcAccounts', '#interval', '#metricsInterval']) $(id).addEventListener('input', markDirty)
+const MODELS = { anthropic: ['claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001'], openai: ['gpt-5.5', 'gpt-5-mini', 'gpt-4.1'], deepseek: ['deepseek-chat', 'deepseek-reasoner'] }
+function renderModel(d) {
+  const sel = $('#model'); if (document.activeElement === sel) return
+  const h = d.health, list = MODELS[h.provider] || []
+  const opts = [['', `Use .env default (${h.model})`], ...list.map(m => [m, m])]
+  if (d.model && !list.includes(d.model)) opts.push([d.model, d.model])
+  opts.push(['__custom', 'Custom model id…'])
+  sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('')
+  sel.value = d.model || ''
+  $('#modelHint').textContent = `Provider: ${h.provider || 'unknown'} · running with ${h.activeModel}`
+}
+$('#model').addEventListener('change', () => {
+  let v = $('#model').value
+  if (v === '__custom') { v = (prompt('Model id (as your provider names it):', data?.model || '') || '').trim(); if (!v) { renderModel(data); return } }
+  act('save-settings', { model: v }).then(() => toast(v ? `Model set to ${v}` : 'Using .env model')).catch(e => toast(e.message, true))
+})
+$('#tabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (!b) return; readTab(); showTab(b.dataset.tab) })
+$('#save').onclick = () => { readTab(); act('save-settings', { intervalMinutes: +$('#interval').value, metricsIntervalHours: +$('#metricsInterval').value, platforms: form }).then(() => { dirty = false; $('#saveState').textContent = 'Saved'; setTimeout(() => $('#saveState').textContent = '', 1500) }).catch(e => toast(e.message, true)) }
+const pickSaving = new Set()
+$('#picks').addEventListener('change', e => {
+  const cb = e.target; if (cb.type !== 'checkbox') return
+  const p = cb.dataset.p, on = cb.checked
+  pickSaving.add(p); cb.parentElement.classList.toggle('on', on)
+  act('save-settings', { platforms: { [p]: { enabled: on } } })
+    .then(() => toast(`${plabel(p)} ${on ? 'on' : 'off'}`))
+    .catch(err => { cb.checked = !on; cb.parentElement.classList.toggle('on', !on); toast(err.message, true) })
+    .finally(() => { pickSaving.delete(p); if (data) render(data) })
+})
+
+// ── render ─────────────────────────────────────────────────────────────────
+function render(d) {
+  const running = d.running
+  $('#health').innerHTML = Object.entries(d.platforms).map(([p, c]) => `<span title="${c.enabled ? 'enabled' : 'disabled'}"><i class="dot ${c.online ? 'on' : c.enabled ? 'bad' : ''}"></i>${esc(c.label)} ${c.online ? 'connected' : 'offline'}${c.enabled ? '' : ' (off)'}</span>`).join('') + `<span><i class="dot ${d.health.keyConfigured ? 'on' : 'bad'}"></i>${d.health.keyConfigured ? esc(d.health.activeModel) : 'no API key'}</span>`
+  if (!$('#picks').children.length) $('#picks').innerHTML = Object.entries(d.platforms).map(([p, c]) => `<label data-p="${p}"><input type="checkbox" data-p="${p}">${esc(c.label)}</label>`).join('')
+  for (const l of $('#picks').children) { const c = d.platforms[l.dataset.p]; const cb = l.firstElementChild; if (!pickSaving.has(l.dataset.p)) { cb.checked = c.enabled; l.classList.toggle('on', c.enabled) } l.title = c.online ? 'browser connected' : 'browser offline — will be launched before the run' }
+  if (!$('#tabs').children.length) $('#tabs').innerHTML = Object.entries(d.platforms).map(([p, c]) => `<button data-tab="${p}">${esc(c.label)}</button>`).join('')
+  for (const b of $('#tabs').children) { const c = d.platforms[b.dataset.tab]; b.innerHTML = `<i class="dot ${c.online ? 'on' : c.enabled ? 'bad' : ''}"></i>${esc(c.label)}`; b.classList.toggle('active', b.dataset.tab === tab) }
+
+  $('#mManual').classList.toggle('active', d.mode === 'manual'); $('#mAuto').classList.toggle('active', d.mode === 'auto')
+  const anyOn = Object.values(d.platforms).some(c => c.enabled)
+  $('#runNow').disabled = !!running || !anyOn; $('#stop').disabled = !running
+  $('#runNow').title = anyOn ? '' : 'Tick at least one platform'
+  $('#runNow').textContent = d.mode === 'auto' ? 'Run now (posts live)' : 'Run now'
+  if (d.mode === 'auto' && d.nextRunAt && !running) { const ms = new Date(d.nextRunAt) - Date.now(); $('#next').textContent = ms <= 0 ? 'Starting…' : `Next run in ${Math.ceil(ms / 60000)} min` } else $('#next').textContent = d.mode === 'auto' ? '' : 'Manual — runs only when you click'
+
+  $('#statusDot').className = 'dot ' + (running ? 'live' : '')
+  $('#bar').classList.toggle('on', !!running)
+  const verb = running ? (running.type === 'post' ? 'Posting approved reply' : d.mode === 'auto' ? 'Scouting & posting' : 'Scouting & drafting') : ''
+  $('#statusText').textContent = running ? `${running.type === 'metrics' ? 'Collecting stats' : verb} on ${plabel(running.platform)}…${running.queued.length ? ' then ' + running.queued.map(plabel).join(', ') : ''}` : 'Idle'
+  $('#elapsed').textContent = running ? '' : (d.runs[0] ? `last run ${ago(d.runs[0].startedAt)} · ${plabel(d.runs[0].platform)}: ${d.runs[0].summary || d.runs[0].status}` : '')
+  $('#runmeta').innerHTML = running ? `<span>elapsed <b id="clock">${mmss(running.startedAt)}</b></span><span>steps <b>${running.steps}</b></span><span>last activity <b id="lastAct">${running.lastActivityAt ? ago(running.lastActivityAt) : (running.launching ? 'starting browser' : 'waiting for agent')}</b></span>` : ''
+  if (running) { const el = $('#log'); const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30; const lines = running.log; el.innerHTML = lines.length ? lines.map((l, i) => `<span class="${i === lines.length - 1 ? 'cur' : ''}">${esc(l)}</span>`).join('\n') : (running.launching ? 'Starting the browser…' : 'Agent is starting up — its browser commands will stream here.'); if (atBottom) el.scrollTop = el.scrollHeight }
+  else if (!$('#log').dataset.keep) $('#log').textContent = d.runs[0]?.summary ? `Last run (${plabel(d.runs[0].platform)}): ${d.runs[0].summary}\nClick a run on the right to see its full log.` : 'Nothing running. Press “Run now” to scout posts and draft replies.'
+
+  const pending = d.drafts.filter(x => x.status === 'pending' || x.status === 'posting' || x.status === 'failed')
+  $('#queueCount').textContent = pending.length
+  $('#queueHint').textContent = d.mode === 'auto' ? 'auto mode posts without review; this queue only fills from manual runs' : ''
+  if (!pending.length) $('#queue').innerHTML = `<div class="empty">No drafts waiting. ${d.mode === 'manual' ? 'Run the bot to get some.' : ''}</div>`
+  else for (const x of pending) {
+    let el = document.getElementById('d-' + x.id)
+    if (!el) { el = document.createElement('div'); el.id = 'd-' + x.id; el.className = 'draft'; $('#queue').prepend(el) }
+    if (editing.has(x.id)) continue
+    const max = d.platforms[x.platform]?.maxChars || 280
+    const sig = [x.status, x.reply, x.error, !!running].join('\u0001')   // only rebuild when something changed — keeps textarea resize/scroll intact
+    if (el.dataset.sig === sig) continue
+    el.dataset.sig = sig
+    el.innerHTML = `
+      <div class="meta"><span class="badge ${x.platform}">${esc(plabel(x.platform))}</span><strong>${x.platform === 'x' ? '@' : ''}${esc(x.author)}</strong><a href="${esc(x.tweetUrl)}" target="_blank" rel="noopener">open post ↗</a><span>${ago(x.createdAt)}</span>${x.status !== 'pending' ? `<span class="badge ${x.status}">${x.status}</span>` : ''}${x.error ? `<span style="color:var(--bad)">${esc(x.error)}</span>` : ''}</div>
+      <div class="tweet">${esc(x.tweetText)}</div>
+      <textarea data-id="${x.id}" data-max="${max}" ${x.status === 'posting' ? 'disabled' : ''}>${esc(x.reply)}</textarea>
+      <div class="actions">
+        <button class="primary" data-approve="${x.id}" ${x.status === 'posting' || running ? 'disabled' : ''}>${x.status === 'failed' ? 'Retry post' : 'Approve & post'}</button>
+        <button class="ghost" data-reject="${x.id}" ${x.status === 'posting' ? 'disabled' : ''}>Reject</button>
+        <span class="count ${x.reply.length > max ? 'over' : ''}">${x.reply.length}/${max}</span>
+      </div>`
+  }
+  for (const el of [...$('#queue').querySelectorAll('.draft')]) if (!pending.some(x => 'd-' + x.id === el.id)) el.remove()
+
+  const hist = d.drafts.filter(x => x.status === 'posted' || x.status === 'rejected').slice(0, 40)
+  $('#history').innerHTML = hist.length ? hist.map(x => `<div class="hist"><time>${ago(x.postedAt || x.createdAt)}</time><span class="st ${x.status === 'posted' ? 'done' : ''}">${x.status}</span><span><span class="badge ${x.platform}">${esc(plabel(x.platform))}</span> ${esc(x.author)} — <em>${esc(x.reply)}</em> <a class="muted" href="${esc(x.tweetUrl)}" target="_blank" rel="noopener">↗</a></span></div>`).join('') : '<div class="empty">Nothing posted yet.</div>'
+
+  $('#runs').innerHTML = d.runs.length ? d.runs.map(r => `<div class="hist" style="cursor:pointer" data-run="${r.id}"><time>${hm(r.startedAt)}</time><span class="st ${r.status}">${r.status}</span><span><span class="badge ${r.platform}">${esc(plabel(r.platform))}</span> ${r.type === 'post' ? 'post' : r.type === 'metrics' ? 'stats' : r.mode}: ${esc(r.summary || '…')}</span></div>`).join('') : '<div class="empty">No runs yet.</div>'
+
+  if (!memDirty && document.activeElement !== $('#memory')) $('#memory').value = d.memory || ''
+  if (!dirty) loadForm(d)
+  else { const meta = d.platforms[tab]; if (meta) $('#pHint').innerHTML = meta.online ? `Browser connected on port ${meta.cdpPort}` : `Browser offline — run <code>bun run setup-chrome --target ${tab}</code> and log in there` }
+}
+
+async function refresh() {
+  try { data = await (await fetch('/api/snapshot', { cache: 'no-store' })).json(); render(data) }
+  catch { $('#statusText').textContent = 'Dashboard offline'; $('#statusDot').className = 'dot bad' }
+}
+
+let memDirty = false
+$('#memory').addEventListener('input', () => { memDirty = true; $('#memState').textContent = 'Unsaved' })
+$('#memSave').onclick = () => act('save-memory', { text: $('#memory').value }).then(() => { memDirty = false; $('#memState').textContent = 'Saved'; setTimeout(() => $('#memState').textContent = '', 1500) }).catch(e => toast(e.message, true))
+$('#mManual').onclick = () => act('set-mode', { mode: 'manual' }).then(() => toast('Manual mode')).catch(e => toast(e.message, true))
+$('#mAuto').onclick = () => { if (confirm('Auto mode posts replies WITHOUT review, on every enabled platform, on the configured interval. Switch on?')) act('set-mode', { mode: 'auto' }).then(() => toast('Auto mode on')).catch(e => toast(e.message, true)) }
+$('#runNow').onclick = () => { delete $('#log').dataset.keep; act('run-now').then(() => toast('Run started')).catch(e => toast(e.message, true)) }
+$('#stop').onclick = () => act('stop').then(() => toast('Stopped')).catch(e => toast(e.message, true))
+
+$('#queue').addEventListener('focusin', e => { if (e.target.tagName === 'TEXTAREA') editing.add(e.target.dataset.id) })
+$('#queue').addEventListener('input', e => { if (e.target.tagName === 'TEXTAREA') { const max = +e.target.dataset.max; const c = e.target.parentElement.querySelector('.count'); c.textContent = `${e.target.value.length}/${max}`; c.classList.toggle('over', e.target.value.length > max) } })
+$('#queue').addEventListener('focusout', e => { if (e.target.tagName === 'TEXTAREA') { const id = e.target.dataset.id; const v = e.target.value.trim(); const d = data?.drafts.find(x => x.id === id); editing.delete(id); if (d && v && v !== d.reply) act('draft-update', { id, reply: v }).catch(err => toast(err.message, true)) } })
+$('#queue').addEventListener('click', e => {
+  const a = e.target.closest('[data-approve]'), r = e.target.closest('[data-reject]')
+  if (a) { const id = a.dataset.approve; const ta = document.querySelector(`textarea[data-id="${id}"]`); const reply = ta.value.trim(); if (reply.length > +ta.dataset.max) return toast(`Reply is over ${ta.dataset.max} characters`, true); delete $('#log').dataset.keep; act('draft-approve', { id, reply }).then(() => toast('Posting…')).catch(err => toast(err.message, true)) }
+  if (r) act('draft-reject', { id: r.dataset.reject }).catch(err => toast(err.message, true))
+})
+$('#runs').addEventListener('click', async e => {
+  const el = e.target.closest('[data-run]'); if (!el) return
+  try { const j = await act('run-log', { id: el.dataset.run }); $('#log').dataset.keep = '1'; $('#log').textContent = j.log.join('\n') || '(empty log)' } catch (err) { toast(err.message, true) }
+})
+
+refresh(); setInterval(refresh, 2000)
+</script>
+</body>
+</html>

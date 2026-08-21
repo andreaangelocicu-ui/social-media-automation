@@ -74,3 +74,6 @@ internal-docs/
 
 # Project-local Claude instructions (not for public repo)
 CLAUDE.md
+
+# Reply-bot dashboard run artifacts
+dashboard/runs/

@@ -23,6 +23,7 @@
     "workflow:run": "bun run scripts/workflow-engine.ts run",
     "workflow:daemon": "bun run scripts/workflow-engine.ts daemon",
     "dashboard": "bun run dashboard/server.ts",
+    "dashboard:install-service": "./scripts/install-service.sh",
     "typecheck": "tsc --noEmit",
     "test": "bun test scripts"
   },
