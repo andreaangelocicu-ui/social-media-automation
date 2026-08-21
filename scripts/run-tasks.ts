@@ -118,9 +118,17 @@ const weeklyNote = isMonday
   ? '\nToday is **Monday** — run both daily AND weekly tasks.'
   : `\nToday is **${dayName}** — run daily tasks only (skip weekly tasks).`
 
-const prompt = `You are Ma Shijian (@mashijiann) running your scheduled social media session for ${dateStr}.
+// ── Load persona (optional) ──────────────────────────────────────────────────
+const PERSONA_PATH = resolve(ROOT, 'persona/persona.md')
+let personaContent = ''
+if (existsSync(PERSONA_PATH)) {
+  personaContent = readFileSync(PERSONA_PATH, 'utf-8')
+}
+
+const prompt = `You are running your scheduled social prospecting session for ${dateStr}.
 ${weeklyNote}${platformNote}
 
+${personaContent ? `## Persona & Instructions\n\n${personaContent}\n` : ''}
 ## Your Task Schedule
 
 ${tasksContent}
@@ -133,25 +141,23 @@ ${workflowResults || '(no workflows ran)'}
 
 ${logSummary}
 
-## Instructions
+## Execution Rules
 
-Execute the tasks above in order:
-1. Monitor own project mentions first
-2. Then engage with relevant content (like posts)
-3. Then leave a technical comment (max 1 per session unless tasks.md says otherwise)
-4. On Mondays: also follow researchers and consider posting original content
-
-Rules:
-- ALWAYS run \`bun run scripts/log-operation.ts check --platform <p> --action <a> --url <url>\` before each action
-- ALWAYS run \`bun run scripts/log-operation.ts add --platform <p> --action <a> --url <url> --status <s> [--note <n>]\` after each successful action
+- Use \`agent-browser --cdp 9222\` for X.com browser automation
+- Use \`agent-browser --cdp 9223\` for LinkedIn browser automation
+- Use the /x-com skill for X.com operations (reply posting, navigation)
+- ALWAYS run \`bun run scripts/log-operation.ts check --platform <p> --action reply --url <url>\` before each reply to avoid duplicates
+- ALWAYS run \`bun run scripts/log-operation.ts add --platform <p> --action reply --url <url> --status success --note "<biscuit-theme>"\` after each successful reply
 - Respect the session constraints in tasks.md
 - If a post URL is already in the operation log for that action, skip it silently
+- Actually POST each reply through the browser, do not just suggest replies
+- After posting all replies, output the summary tables as described in the persona
 
-At the end, run \`bun run scripts/log-operation.ts recent --limit 20\` and report:
-- What tasks were completed
-- What actions were taken (with URLs)
+At the end, run \`bun run scripts/log-operation.ts recent --limit 30\` and report:
+- How many posts were replied to on each platform
+- Which posts were replied to (with URLs)
 - What was skipped and why
-- Any errors or restrictions encountered`
+- Any errors encountered`
 
 // ── Dry run ───────────────────────────────────────────────────────────────────
 if (isDryRun) {

@@ -15,7 +15,12 @@ import { readdir, stat, open } from 'fs/promises'
 import { join } from 'path'
 import { homedir } from 'os'
 
-const PROJECT_DIR = join(homedir(), '.claude', 'projects', '-Users-jason-Projects-msj-locoremind-locoagent')
+// Auto-detect the project directory by converting the working directory to
+// Claude's convention: absolute path with separators replaced by dashes.
+import { resolve } from 'path'
+const cwd = resolve(process.cwd() ?? '.')
+const projectSlug = cwd.replace(/[\/ ]/g, '-')
+const PROJECT_DIR = join(homedir(), '.claude', 'projects', projectSlug)
 const POLL_INTERVAL_MS = 200
 
 // ANSI colors

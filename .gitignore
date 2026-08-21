@@ -62,6 +62,9 @@ Desktop.ini
 workflows/state.json
 workflows/.tmp/
 workflows/.locks/
+dashboard/state.json
+dashboard/settings.json
+dashboard/settings-history/
 
 # Persona (private identity and runtime data)
 persona/
