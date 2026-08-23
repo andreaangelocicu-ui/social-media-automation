@@ -5,8 +5,8 @@
  *   bun run dashboard            → http://127.0.0.1:4317
  *
  * Modes
- *   manual : each run scouts posts and drafts replies → you approve/edit/reject in the queue
- *   auto   : runs on a timer, drafts AND posts replies without review
+ *   manual : runs scout posts and draft replies / compose original posts → you approve/edit/reject in the inbox
+ *   auto   : reply sweeps run on a timer and original posts go out at scheduled slots, without review
  *
  * Every run spawns the LocoAgent CLI in --print mode with a generated prompt, one platform at a
  * time. The agent drives the platform's isolated Chrome (see config/browser-targets.json) and
@@ -14,7 +14,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { extname, join, resolve } from 'node:path'
 
 const ROOT = resolve(import.meta.dir, '..')
 // Bind to 127.0.0.1 by default. On a headless Mac mini set DASHBOARD_HOST=0.0.0.0 only behind a
@@ -22,6 +22,7 @@ const ROOT = resolve(import.meta.dir, '..')
 const HOST = process.env.DASHBOARD_HOST || '127.0.0.1'
 const PORT = Number(process.env.DASHBOARD_PORT || 4317)
 const MEMORY_PATH = join(ROOT, 'persona', 'memory.md')
+const CONTEXT_DIR = join(ROOT, 'persona', 'context')   // operator-uploaded background files (gitignored with persona/)
 // The agent CLI writes a session transcript here; tailing it gives a live activity feed during --print runs.
 const SESSION_DIR = join(homedir(), '.claude', 'projects', ROOT.replace(/[\/ ]/g, '-'))
 const RUN_FILE_RETENTION_MS = 14 * 24 * 60 * 60_000
@@ -32,29 +33,39 @@ const RUN_TIMEOUT_MS = 25 * 60_000
 // ── Platforms ────────────────────────────────────────────────────────────────
 type Platform = 'x' | 'linkedin'
 const PLATFORMS: Platform[] = ['x', 'linkedin']
-const PLATFORM_META: Record<Platform, { label: string; replyNoun: string; maxChars: number; homeLabel: string }> = {
-  x: { label: 'X', replyNoun: 'reply', maxChars: 280, homeLabel: 'Home timeline' },
-  linkedin: { label: 'LinkedIn', replyNoun: 'comment', maxChars: 1250, homeLabel: 'Home feed' },
+const PLATFORM_META: Record<Platform, { label: string; replyNoun: string; maxChars: number; maxPostChars: number; homeLabel: string }> = {
+  x: { label: 'X', replyNoun: 'reply', maxChars: 280, maxPostChars: 280, homeLabel: 'Home timeline' },
+  linkedin: { label: 'LinkedIn', replyNoun: 'comment', maxChars: 1250, maxPostChars: 3000, homeLabel: 'Home feed' },
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
 type DraftStatus = 'pending' | 'posting' | 'posted' | 'rejected' | 'failed' | 'deleted'
-interface Draft { id: string; platform: Platform; tweetUrl: string; author: string; tweetText: string; reply: string; status: DraftStatus; createdAt: string; postedAt?: string; error?: string; replyUrl?: string }
+// kind 'reply': a reply/comment to tweetUrl by author. kind 'post': an original post — tweetUrl/replyUrl become
+// the published post's own URL, tweetText holds the idea/topic it was written from.
+type DraftKind = 'reply' | 'post'
+interface Draft { id: string; kind: DraftKind; platform: Platform; tweetUrl: string; author: string; tweetText: string; reply: string; originalReply?: string; idea?: string; status: DraftStatus; createdAt: string; postedAt?: string; error?: string; replyUrl?: string }
 interface ReplyMetrics { likes: number; replies: number; reposts: number; views: number; updatedAt: string; hidden?: boolean }
 interface Metrics { snapshots: { ts: string; platform: Platform; followers: number; following: number }[]; replies: Record<string, ReplyMetrics>; lastRunAt: string | null; intervalHours: number; model: string }
 const STATS_DEFAULT_MODEL = 'claude-haiku-4-5'   // counting likes does not need a frontier model
 interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number }
-interface Run { id: string; platform: Platform; type: 'scout' | 'post' | 'metrics'; mode: 'manual' | 'auto'; startedAt: string; endedAt?: string; status: 'running' | 'done' | 'failed' | 'stopped'; summary?: string; draftsFound?: number; log: string[]; steps?: number; lastActivityAt?: string; usage?: Usage; model?: string; costUsd?: number | null }
+type RunType = 'scout' | 'post' | 'metrics' | 'compose'   // scout = find+draft replies, compose = write original posts, post = publish one approved draft
+interface Run { id: string; platform: Platform; type: RunType; mode: 'manual' | 'auto'; startedAt: string; endedAt?: string; status: 'running' | 'done' | 'failed' | 'stopped'; summary?: string; draftsFound?: number; log: string[]; steps?: number; lastActivityAt?: string; usage?: Usage; model?: string; costUsd?: number | null }
 interface CostEntry { ts: string; runId: string; platform: Platform; type: Run['type']; model: string; usd: number | null; tokens: number }
-interface PlatformConfig { enabled: boolean; maxReplies: number; prompt: string; sources: { timeline: boolean; keywords: string[]; accounts: string[] } }
+// maxReplies = drafts per manual run, autoMaxReplies = replies actually posted per auto sweep
+// posts: original-post settings — times are local "HH:MM" slots (auto mode publishes one post per slot),
+// perRun = drafts per manual "Draft posts" run, ideas = operator one-liners consumed first.
+interface PostConfig { enabled: boolean; prompt: string; topics: string; ideas: string[]; times: string[]; perRun: number }
+interface PlatformConfig { enabled: boolean; maxReplies: number; autoMaxReplies: number; prompt: string; sources: { timeline: boolean; keywords: string[]; accounts: string[] }; posts: PostConfig }
 interface State {
   mode: 'manual' | 'auto'
   intervalMinutes: number
   model: string            // '' = use the model from .env
+  avoid: string            // operator "don'ts" — hard rules injected into every scout prompt
   platforms: Record<Platform, PlatformConfig>
   drafts: Draft[]
   runs: Run[]
   nextRunAt: string | null
+  lastComposeAt: Record<Platform, string | null>   // last scheduled post slot that fired, per platform
   metrics: Metrics
   costs: CostEntry[]
 }
@@ -63,18 +74,27 @@ const DEFAULT_PROMPTS: Record<Platform, string> = {
   x: `You are a witty, friendly person on X. Write replies that are genuinely funny or add a sharp observation — never generic, never sycophantic, never "great post!". One or two sentences, under 200 characters. No hashtags, no emojis. Match the language and tone of the tweet. If the tweet is about something sad or serious, be kind instead of funny.`,
   linkedin: `You are a sharp, likeable professional on LinkedIn. Write comments that add a genuine insight, a concrete example, or a light touch of humour that fits a professional feed — never "Great post!", never corporate fluff, never lecture. Two to four sentences, under 400 characters. No hashtags, no emojis. Match the language of the post.`,
 }
-const defaultPlatform = (p: Platform): PlatformConfig => ({ enabled: p === 'x', maxReplies: 3, prompt: DEFAULT_PROMPTS[p], sources: { timeline: true, keywords: [], accounts: [] } })
-const defaults = (): State => ({ mode: 'manual', intervalMinutes: 60, model: '', platforms: { x: defaultPlatform('x'), linkedin: defaultPlatform('linkedin') }, drafts: [], runs: [], nextRunAt: null, metrics: { snapshots: [], replies: {}, lastRunAt: null, intervalHours: 24, model: STATS_DEFAULT_MODEL }, costs: [] })
+const DEFAULT_POST_PROMPTS: Record<Platform, string> = {
+  x: `Write like a sharp, curious builder talking to peers — one clear idea per post, a concrete detail or number, an opinion you would defend. Plain sentences, no hashtags, no emojis, no "thread 🧵", no engagement bait. Under 240 characters.`,
+  linkedin: `Write like a founder sharing something they actually learned this week: a short hook line, two to five tight sentences with one concrete example, and a clear takeaway. No hashtags, no emojis, no "I'm humbled", no corporate fluff. Under 900 characters, line breaks between thoughts.`,
+}
+const defaultPosts = (p: Platform): PostConfig => ({ enabled: false, prompt: DEFAULT_POST_PROMPTS[p], topics: '', ideas: [], times: ['09:30'], perRun: 2 })
+const defaultPlatform = (p: Platform): PlatformConfig => ({ enabled: p === 'x', maxReplies: 3, autoMaxReplies: 2, prompt: DEFAULT_PROMPTS[p], sources: { timeline: true, keywords: [], accounts: [] }, posts: defaultPosts(p) })
+const defaults = (): State => ({ mode: 'manual', intervalMinutes: 60, model: '', avoid: '', platforms: { x: defaultPlatform('x'), linkedin: defaultPlatform('linkedin') }, drafts: [], runs: [], nextRunAt: null, lastComposeAt: { x: null, linkedin: null }, metrics: { snapshots: [], replies: {}, lastRunAt: null, intervalHours: 24, model: STATS_DEFAULT_MODEL }, costs: [] })
 
 function loadState(): State {
   const s = defaults()
   try {
     const raw = JSON.parse(readFileSync(STATE_PATH, 'utf-8'))
-    Object.assign(s, { mode: raw.mode ?? s.mode, intervalMinutes: raw.intervalMinutes ?? s.intervalMinutes, model: typeof raw.model === 'string' ? raw.model : '', drafts: raw.drafts ?? [], runs: raw.runs ?? [], nextRunAt: raw.nextRunAt ?? null, metrics: { ...s.metrics, ...(raw.metrics ?? {}) }, costs: Array.isArray(raw.costs) ? raw.costs : [] })
-    for (const p of PLATFORMS) if (raw.platforms?.[p]) s.platforms[p] = { ...s.platforms[p], ...raw.platforms[p], sources: { ...s.platforms[p].sources, ...raw.platforms[p].sources } }
+    Object.assign(s, { mode: raw.mode ?? s.mode, intervalMinutes: raw.intervalMinutes ?? s.intervalMinutes, model: typeof raw.model === 'string' ? raw.model : '', avoid: typeof raw.avoid === 'string' ? raw.avoid : '', drafts: raw.drafts ?? [], runs: raw.runs ?? [], nextRunAt: raw.nextRunAt ?? null, metrics: { ...s.metrics, ...(raw.metrics ?? {}) }, costs: Array.isArray(raw.costs) ? raw.costs : [] })
+    for (const p of PLATFORMS) if (raw.platforms?.[p]) {
+      s.platforms[p] = { ...s.platforms[p], ...raw.platforms[p], sources: { ...s.platforms[p].sources, ...raw.platforms[p].sources }, posts: { ...defaultPosts(p), ...(raw.platforms[p].posts ?? {}) } }
+      if (!Number.isFinite(raw.platforms[p].autoMaxReplies)) s.platforms[p].autoMaxReplies = s.platforms[p].maxReplies   // pre-autoMaxReplies state files
+      if (raw.lastComposeAt?.[p]) s.lastComposeAt[p] = raw.lastComposeAt[p]
+    }
     // migrate from the single-platform (X-only) layout
     if (!raw.platforms && raw.prompt) s.platforms.x = { ...s.platforms.x, prompt: raw.prompt, maxReplies: raw.maxReplies ?? 3, sources: { ...s.platforms.x.sources, ...raw.sources } }
-    for (const d of s.drafts) { d.platform ||= 'x'; if (d.status === 'posting') d.status = 'pending' }
+    for (const d of s.drafts) { d.platform ||= 'x'; d.kind ||= 'reply'; if (d.status === 'posting') d.status = 'pending' }
     for (const r of s.runs) { r.platform ||= 'x'; if (r.status === 'running') { r.status = 'failed'; r.endedAt = r.endedAt ?? new Date().toISOString(); r.summary = 'interrupted — dashboard restarted while the agent was running' } }
   } catch {}
   return s
@@ -133,6 +153,79 @@ function memoryForPrompt(): string {
   const [head, tail = ''] = text.split('## Agent notes')
   const notes = tail.split('\n').filter(Boolean).slice(-60).join('\n')
   return `${head.trim()}\n\n## Agent notes (most recent last)\n${notes || '(none yet)'}`
+}
+
+// ── Context library ──────────────────────────────────────────────────────────
+// Files the operator uploads (bio, product sheets, brand guide, photos…) live in persona/context/
+// and persist across restarts. Small text files are inlined into every scout prompt; PDFs, images
+// and long documents are listed by path for the agent to open with its Read tool.
+const CONTEXT_MAX_BYTES = 25 * 1024 * 1024
+const CONTEXT_TEXT_EXT = new Set(['.txt', '.md', '.markdown', '.csv', '.json'])
+const CONTEXT_EXT = new Set([...CONTEXT_TEXT_EXT, '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp'])
+const CONTEXT_INLINE_CHARS = 6000, CONTEXT_INLINE_TOTAL = 24000
+const safeName = (name: string) => name.split(/[\\/]/).pop()!.replace(/[^\w.\- ()]/g, '_').replace(/^\.+/, '').slice(0, 120)
+interface ContextFile { name: string; size: number; kind: 'text' | 'pdf' | 'image'; addedAt: string }
+const contextKind = (name: string): ContextFile['kind'] => { const e = extname(name).toLowerCase(); return CONTEXT_TEXT_EXT.has(e) ? 'text' : e === '.pdf' ? 'pdf' : 'image' }
+function listContext(): ContextFile[] {
+  try {
+    return readdirSync(CONTEXT_DIR).filter(f => CONTEXT_EXT.has(extname(f).toLowerCase())).map(f => { const st = statSync(join(CONTEXT_DIR, f)); return { name: f, size: st.size, kind: contextKind(f), addedAt: st.mtime.toISOString() } }).sort((a, b) => a.name.localeCompare(b.name))
+  } catch { return [] }
+}
+function contextForPrompt(): string {
+  const files = listContext(); if (!files.length) return ''
+  const out: string[] = []; let inlined = 0
+  for (const f of files) {
+    const path = join(CONTEXT_DIR, f.name)
+    if (f.kind === 'text' && inlined < CONTEXT_INLINE_TOTAL) {
+      let text = ''; try { text = readFileSync(path, 'utf-8').trim() } catch {}
+      const cut = text.length > CONTEXT_INLINE_CHARS
+      text = text.slice(0, CONTEXT_INLINE_CHARS); inlined += text.length
+      out.push(`### ${f.name}\n${text}${cut ? `\n(truncated — the full file is at ${path}, open it with the Read tool if you need more)` : ''}`)
+    } else out.push(`### ${f.name} (${f.kind}, ${Math.round(f.size / 1024)} KB) — open it with the Read tool: ${path}`)
+  }
+  return out.join('\n\n')
+}
+async function handleUpload(req: Request): Promise<Response> {
+  if (!originOk(req)) return fail('Origin rejected', 403)
+  let fd: FormData; try { fd = await req.formData() } catch { return fail('Invalid upload') }
+  mkdirSync(CONTEXT_DIR, { recursive: true })
+  const saved: string[] = [], skipped: string[] = []
+  for (const v of fd.getAll('files')) {
+    if (!(v instanceof File)) continue
+    const name = safeName(v.name)
+    if (!name || !CONTEXT_EXT.has(extname(name).toLowerCase())) { skipped.push(`${v.name}: unsupported type (use txt, md, csv, json, pdf or images)`); continue }
+    if (v.size > CONTEXT_MAX_BYTES) { skipped.push(`${v.name}: over ${CONTEXT_MAX_BYTES / 1048576} MB`); continue }
+    await Bun.write(join(CONTEXT_DIR, name), v)
+    saved.push(name)
+  }
+  return json({ ok: true, saved, skipped })
+}
+
+// ── Operator review feedback ─────────────────────────────────────────────────
+// What the operator did with earlier drafts in manual mode — rewrote, rejected, or approved as-is —
+// is the most direct signal of the voice they want. It is fed into every scout prompt, so the
+// judgement given during manual review carries over when the bot is switched to auto.
+const FEEDBACK_EDITED = 5, FEEDBACK_REJECTED = 6, FEEDBACK_APPROVED = 3, RECENT_POSTED = 12
+const clip = (v: unknown, n = 220) => { const t = String(v ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t }
+const wasEdited = (d: Draft) => Boolean(d.originalReply && d.originalReply !== d.reply)
+function reviewFeedback(p: Platform, kind: DraftKind = 'reply'): string {
+  const noun = kind === 'post' ? 'post' : PLATFORM_META[p].replyNoun
+  const mine = state.drafts.filter(d => d.platform === p && (d.kind ?? 'reply') === kind)   // newest first
+  const to = (d: Draft) => kind === 'post' ? `(${clip(d.tweetText, 50) || 'no topic'})` : `${p === 'x' ? '@' : ''}${d.author}`
+  const edited = mine.filter(d => d.status === 'posted' && wasEdited(d)).slice(0, FEEDBACK_EDITED)
+  const rejected = mine.filter(d => d.status === 'rejected').slice(0, FEEDBACK_REJECTED)
+  const approved = mine.filter(d => d.status === 'posted' && !wasEdited(d)).slice(0, FEEDBACK_APPROVED)
+  const parts: string[] = []
+  const Plural = noun === 'reply' ? 'Replies' : noun === 'comment' ? 'Comments' : 'Posts'
+  const lead = (d: Draft) => kind === 'post' ? `- ${to(d)}` : `- to ${to(d)}`
+  if (edited.length) parts.push(`${Plural} the operator rewrote before posting — the rewrite is the voice they want, learn from the difference:\n${edited.map(d => `${lead(d)}: you wrote "${clip(d.originalReply)}" → operator changed it to "${clip(d.reply)}"`).join('\n')}`)
+  if (rejected.length) parts.push(`Drafts the operator rejected (${kind === 'post' ? 'wrong topic, tone or angle' : `the post was a poor target or the ${noun} missed the mark`} — do not produce more like these):\n${rejected.map(d => `${lead(d)}${kind === 'post' ? '' : ` on "${clip(d.tweetText, 90)}"`}: "${clip(d.reply)}"`).join('\n')}`)
+  if (approved.length) parts.push(`${Plural} the operator approved unchanged:\n${approved.map(d => `${lead(d)}: "${clip(d.reply)}"`).join('\n')}`)
+  return parts.join('\n\n')
+}
+// The agent starts every run blank, so without this it happily reuses the same joke ten times.
+function recentPosted(p: Platform, kind: DraftKind = 'reply'): string {
+  return state.drafts.filter(d => d.platform === p && (d.kind ?? 'reply') === kind && d.status === 'posted').slice(0, RECENT_POSTED).map(d => `- "${clip(d.reply, kind === 'post' ? 400 : 200)}"`).join('\n')
 }
 
 // ── Browser self-healing ─────────────────────────────────────────────────────
@@ -269,11 +362,17 @@ function scoutPrompt(p: Platform, outFile: string, post: boolean): string {
   for (const a of s.accounts) sources.push(`- Recent posts by ${p === 'x' ? '@' : ''}${a}.`)
   const me = account(p)
   const noun = meta.replyNoun
+  const limit = post ? cfg.autoMaxReplies : cfg.maxReplies
+  const plural = noun === 'reply' ? 'replies' : 'comments'
+  const feedback = reviewFeedback(p)
+  const recent = recentPosted(p)
+  const avoid = state.avoid.trim()
+  const context = contextForPrompt()
   return `You are running an automated ${meta.label} ${noun} session. Work autonomously, do not ask questions, and finish.
 
 ${platformGuide(p)}
 
-GOAL: find up to ${cfg.maxReplies} posts worth ${noun === 'reply' ? 'replying' : 'commenting'} on, draft a ${noun} for each${post ? `, then post the ${noun}s` : ` (DO NOT post anything — draft only)`}.
+GOAL: find up to ${limit} posts worth ${noun === 'reply' ? 'replying' : 'commenting'} on, draft a ${noun} for each${post ? `, then post the ${plural}. HARD CAP: post at most ${limit} ${plural} in this run` : ` (DO NOT post anything — draft only)`}.
 
 WHERE TO LOOK:
 ${sources.join('\n') || `- The ${meta.homeLabel.toLowerCase()}.`}
@@ -289,12 +388,30 @@ ${noun.toUpperCase()} STYLE (written by the operator — follow it closely):
 ${cfg.prompt}
 """
 Hard limits: plain text, under ${p === 'x' ? 240 : 600} characters, no links.
-
+${avoid ? `
+DON'TS — hard rules from the operator. These override the style prompt, the memory, and your own taste. Re-read them before every ${noun} you write:
+"""
+${avoid}
+"""
+` : ''}${recent ? `
+YOUR RECENT ${plural.toUpperCase()} (already posted, newest first). Do NOT reuse a joke, metaphor, angle, opening or sentence structure from these — every new ${noun} must feel like a different thought:
+${recent}
+` : ''}${feedback ? `
+OPERATOR REVIEW FEEDBACK (what the operator did with your earlier ${plural} — treat it as style guidance that outranks your own taste):
+"""
+${feedback}
+"""
+` : ''}
 MEMORY (persistent across runs — use it, and add to it):
 """
 ${memoryForPrompt()}
 """
-${post ? `
+${context ? `
+BACKGROUND CONTEXT uploaded by the operator (who you are posting as, products, brand, style references — draw on it whenever it makes a ${noun} more specific or credible; never paste it verbatim):
+"""
+${context}
+"""
+` : ''}${post ? `
 POSTING: for each draft, open the post URL and publish the ${noun} as described above. After a successful post run:
     bun run scripts/log-operation.ts add --platform ${p} --action ${noun} --url "<post url>" --status success --note "<${noun} text>"
 Then try to capture the permalink of YOUR OWN ${noun} (${replyUrlHint(p)}) and include it as "replyUrl" (null if you cannot get it in one attempt).
@@ -308,7 +425,89 @@ OUTPUT (required): when done, write a JSON file to ${outFile} using Bash, e.g.
 Write the file even if you found nothing ({"drafts":[],"memory":[]}). Then finish with a one-line summary of what you did.`
 }
 
+// How to publish an original post on each platform (replies are covered by platformGuide).
+function composeGuide(p: Platform): string {
+  if (p === 'x') return `PUBLISHING A POST ON X: follow /x-com 3.1 — open https://x.com/home, fill the inline compose textbox "Post text", click the enabled "Post" button, then confirm the post appears at the top of your profile (/x-com 1.4 — it is the first non-pinned post). Its permalink is the timestamp link on that post (https://x.com/<you>/status/<id>).`
+  return `PUBLISHING A POST ON LINKEDIN: open https://www.linkedin.com/feed/, click the button "Start a post", fill the textbox "Text editor for creating content" (contenteditable — use \`${abPrefix('linkedin')} fill <ref> "text"\`; keep line breaks), then click the "Post" button in the dialog footer (NOT "Schedule"). Confirm the post appears at the top of https://www.linkedin.com/in/me/recent-activity/all/ and get its URL via its "…" control menu → "Copy link to post" → \`${abPrefix('linkedin')} clipboard read\`.`
+}
+function postUrlHint(p: Platform): string {
+  return p === 'x' ? 'timestamp link on the post → https://x.com/<you>/status/<id>' : '"…" menu on the post → "Copy link to post" → `' + abPrefix('linkedin') + ' clipboard read`'
+}
+function composePrompt(p: Platform, outFile: string, publish: boolean, count: number): string {
+  const cfg = state.platforms[p].posts; const meta = PLATFORM_META[p]
+  const ideas = cfg.ideas.filter(Boolean)
+  const avoid = state.avoid.trim(), feedback = reviewFeedback(p, 'post'), recent = recentPosted(p, 'post'), context = contextForPrompt()
+  return `You are running an automated ${meta.label} posting session: write ${count} original post${count === 1 ? '' : 's'}${publish ? ' and publish them' : ' as DRAFTS (do not publish anything)'}. Work autonomously, do not ask questions, and finish.
+
+${platformGuide(p)}
+
+${composeGuide(p)}
+
+GOAL: ${count} original post${count === 1 ? '' : 's'}, each a distinct idea. ${publish ? `HARD CAP: publish at most ${count} in this run.` : ''}
+
+WHAT TO WRITE ABOUT (in this order of preference):
+${ideas.length ? `1. The operator's IDEAS INBOX — take ideas from the top, one per post, and quote the exact line you used in "idea":
+${ideas.map(i => `   - ${i}`).join('\n')}
+2. ` : '1. '}Topics / content pillars: ${cfg.topics.trim() || '(none given — use the background context and recent news in the operator\'s field)'}
+${ideas.length ? '3' : '2'}. The background context below (products, story, expertise). Never invent facts, numbers, customers or events that are not in the context or the idea.
+You may open ${meta.label} or the web briefly for a concrete, current hook, but do not spend more than a few minutes researching.
+
+VOICE (written by the operator — follow it closely):
+"""
+${cfg.prompt}
+"""
+Hard limits: plain text, under ${p === 'x' ? 270 : 1200} characters, no links unless the idea explicitly contains one, no hashtags.
+${avoid ? `
+DON'TS — hard rules from the operator. These override the voice prompt, the memory, and your own taste. Re-read them before every post you write:
+"""
+${avoid}
+"""
+` : ''}${recent ? `
+YOUR RECENT POSTS (already published, newest first). Do NOT reuse an idea, hook, metaphor, structure or opening from these — every new post must be a different thought:
+${recent}
+` : ''}${feedback ? `
+OPERATOR REVIEW FEEDBACK (what the operator did with your earlier posts — treat it as style guidance that outranks your own taste):
+"""
+${feedback}
+"""
+` : ''}
+MEMORY (persistent across runs — use it, and add to it):
+"""
+${memoryForPrompt()}
+"""
+${context ? `
+BACKGROUND CONTEXT uploaded by the operator (who you are posting as, products, brand, style references — this is your raw material; never paste it verbatim):
+"""
+${context}
+"""
+` : ''}${publish ? `
+PUBLISHING: publish each post as described above. After each successful post run:
+    bun run scripts/log-operation.ts add --platform ${p} --action post --url "<post url>" --status success --note "<first 60 chars of the post>"
+and capture the post's own URL (${postUrlHint(p)}) as "postUrl" (null if you cannot get it in one attempt). If publishing fails, record "posted": false with an "error" and move on.
+` : ''}
+OUTPUT (required): when done, write a JSON file to ${outFile} using Bash, e.g.
+    cat > "${outFile}" <<'EOF'
+    {"posts":[{"text":"<the post, exactly as ${publish ? 'published' : 'drafted'}>","idea":"<the ideas-inbox line you used, verbatim, or null>","posted":${publish}${publish ? ',"postUrl":"<url or null>"' : ''}}],
+     "memory":["<0-3 short notes worth remembering for future posting runs>"]}
+    EOF
+Write the file even if you produced nothing ({"posts":[],"memory":[]}). Then finish with a one-line summary of what you did.`
+}
+
 function postPrompt(d: Draft, outFile: string): string {
+  if (d.kind === 'post') return `Work autonomously and do not ask questions.
+
+${platformGuide(d.platform)}
+
+${composeGuide(d.platform)}
+
+TASK: publish a new post on ${PLATFORM_META[d.platform].label} with EXACTLY this text (do not change a single character; keep the line breaks):
+"""
+${d.reply}
+"""
+Verify the post appears on your profile. Then run:
+    bun run scripts/log-operation.ts add --platform ${d.platform} --action post --url "<post url>" --status success --note "dashboard approved"
+Capture the post's own URL (${postUrlHint(d.platform)}).
+Finally write ${outFile} with Bash: {"posted":true,"postUrl":"<url or null>"} on success, or {"posted":false,"error":"<why>"} on failure. Finish with a one-line summary.`
   const noun = PLATFORM_META[d.platform].replyNoun
   return `Work autonomously and do not ask questions.
 
@@ -350,7 +549,7 @@ function profileUrl(p: Platform): string {
 function metricsPrompt(p: Platform, outFile: string): string {
   const meta = PLATFORM_META[p]; const noun = meta.replyNoun
   const posted = metricsTargets(p)
-  const list = posted.map(d => `- id=${d.id} · ${d.replyUrl ? `OWN ${noun.toUpperCase()} URL: ${d.replyUrl}` : `parent post: ${d.tweetUrl}`} · your ${noun} starts with: "${d.reply.slice(0, 70).replace(/"/g, "'")}"`).join('\n')
+  const list = posted.map(d => d.kind === 'post' ? `- id=${d.id} · YOUR OWN POST: ${d.replyUrl || d.tweetUrl || '(url unknown — find it on your profile)'} · starts with: "${d.reply.slice(0, 70).replace(/"/g, "'")}" (read the counts on the post itself)` : `- id=${d.id} · ${d.replyUrl ? `OWN ${noun.toUpperCase()} URL: ${d.replyUrl}` : `parent post: ${d.tweetUrl}`} · your ${noun} starts with: "${d.reply.slice(0, 70).replace(/"/g, "'")}"`).join('\n')
   const fields = p === 'x' ? '"likes","replies","reposts","views"' : '"likes" (reactions),"replies" (comments)'
   return `You are collecting engagement statistics. READ ONLY — do not like, reply, follow, or post anything. Work autonomously and finish.
 
@@ -375,8 +574,11 @@ Write the file even if something failed (use null for unknown numbers). Then fin
 
 // ── Agent process management ─────────────────────────────────────────────────
 let current: { run: Run; proc: ReturnType<typeof Bun.spawn> | null; outFile: string; draftId?: string; timer: ReturnType<typeof setTimeout> } | null = null
-let scoutQueue: Platform[] = []   // platforms still waiting for a scout run in this sweep
-let metricsQueue: Platform[] = [] // platforms still waiting for a metrics run in this sweep
+// Runs are one platform at a time; a sweep queues one item per platform and finishRun starts the next.
+type QueueItem = { type: 'scout' | 'metrics' | 'compose'; platform: Platform; publish?: boolean; count?: number }
+let queue: QueueItem[] = []
+const METRICS_RETRY_MS = 60 * 60_000
+let metricsRetryAt = 0            // a failed stats run backs off instead of retrying every minute
 
 function appendLog(run: Run, chunk: string) {
   for (const line of chunk.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\n')) { const t = line.trimEnd(); if (t) run.log.push(t) }
@@ -397,6 +599,10 @@ function startRun(platform: Platform, type: Run['type'], buildPrompt: (outFile: 
   // .env never overrides an existing variable (stubs/globals.ts), so an explicit LLM_MODEL here wins.
   const model = type === 'metrics' ? (state.metrics.model || state.model) : state.model
   if (model) { env.LLM_MODEL = model; delete env.ANTHROPIC_MODEL; delete env.OPENAI_MODEL }
+  // Haiku requests are rejected by the API (400 "cache_control.scope: global is only valid when every
+  // preceding block is also globally scoped") with the CLI's experimental cache betas on; the kill
+  // switch keeps plain prompt caching and makes Haiku work again. Frontier models are unaffected.
+  if (/haiku/i.test(model || envDefault.model)) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1'
   appendLog(run, `[dashboard] ${type} run on ${platform} · model ${model || envDefault.model + ' (.env)'}`)
   const timer = setTimeout(() => { appendLog(run, `[dashboard] run exceeded ${RUN_TIMEOUT_MS / 60000} min — killing`); try { current?.proc?.kill() } catch {} }, RUN_TIMEOUT_MS)
   current = { run, proc: null, outFile, draftId, timer }
@@ -430,11 +636,11 @@ function finishRun(code: number) {
 
   if (run.type === 'scout') {
     const found = Array.isArray(result?.drafts) ? result.drafts : []
-    const known = new Set(state.drafts.map(d => d.tweetUrl))
+    const known = new Set(state.drafts.filter(d => d.kind !== 'post').map(d => d.tweetUrl))
     let added = 0
     for (const f of found) {
       if (!f?.tweetUrl || !f?.reply || known.has(f.tweetUrl)) continue
-      state.drafts.unshift({ id: uid(), platform: run.platform, tweetUrl: String(f.tweetUrl), author: String(f.author ?? '').replace(/^@/, ''), tweetText: String(f.tweetText ?? ''), reply: String(f.reply), status: f.posted ? 'posted' : f.error ? 'failed' : 'pending', createdAt: nowIso(), postedAt: f.posted ? nowIso() : undefined, error: f.error ? String(f.error) : undefined, replyUrl: typeof f.replyUrl === 'string' && /^https?:/.test(f.replyUrl) ? f.replyUrl : undefined })
+      state.drafts.unshift({ id: uid(), kind: 'reply', platform: run.platform, tweetUrl: String(f.tweetUrl), author: String(f.author ?? '').replace(/^@/, ''), tweetText: String(f.tweetText ?? ''), reply: String(f.reply), status: f.posted ? 'posted' : f.error ? 'failed' : 'pending', createdAt: nowIso(), postedAt: f.posted ? nowIso() : undefined, error: f.error ? String(f.error) : undefined, replyUrl: typeof f.replyUrl === 'string' && /^https?:/.test(f.replyUrl) ? f.replyUrl : undefined })
       added++
     }
     run.draftsFound = added
@@ -444,6 +650,20 @@ function finishRun(code: number) {
     const plural = added === 1 ? noun : noun === 'reply' ? 'replies' : 'comments'
     const what = run.mode === 'auto' ? `${plural} posted` : `draft${added === 1 ? '' : 's'}`
     run.summary = !result ? `agent exited (${code}) without writing results${lastWords ? ' — ' + lastWords : ''}` : added ? `${added} new ${what}` : `nothing found${lastWords ? ' — ' + lastWords : ''}`
+  } else if (run.type === 'compose') {
+    const found = Array.isArray(result?.posts) ? result.posts : []
+    let drafted = 0, published = 0
+    for (const f of found) {
+      if (!f?.text || typeof f.text !== 'string') continue
+      const url = typeof f.postUrl === 'string' && /^https?:/.test(f.postUrl) ? f.postUrl : undefined
+      const idea = typeof f.idea === 'string' && f.idea.trim() ? f.idea.trim() : undefined
+      state.drafts.unshift({ id: uid(), kind: 'post', platform: run.platform, tweetUrl: url ?? '', author: '', tweetText: idea ?? '', reply: f.text.trim().slice(0, PLATFORM_META[run.platform].maxPostChars), idea, status: f.posted ? 'posted' : f.error ? 'failed' : 'pending', createdAt: nowIso(), postedAt: f.posted ? nowIso() : undefined, error: f.error ? String(f.error) : undefined, replyUrl: url })
+      if (f.posted) { published++; if (idea) consumeIdea(run.platform, idea) } else drafted++
+    }
+    run.draftsFound = drafted + published
+    if (Array.isArray(result?.memory)) appendMemory(run.platform, result.memory)
+    if (run.status === 'running') run.status = code === 0 || result ? 'done' : 'failed'
+    run.summary = !result ? `agent exited (${code}) without writing results${lastWords ? ' — ' + lastWords : ''}` : published || drafted ? [published && `${published} post${published === 1 ? '' : 's'} published`, drafted && `${drafted} post draft${drafted === 1 ? '' : 's'}`].filter(Boolean).join(', ') : `no post written${lastWords ? ' — ' + lastWords : ''}`
   } else if (run.type === 'metrics') {
     const num = (v: unknown) => { const n = typeof v === 'string' ? Number(v.replace(/[^0-9.]/g, '')) : Number(v); return Number.isFinite(n) ? Math.round(n) : null }
     const followers = num(result?.followers), following = num(result?.following)
@@ -463,53 +683,71 @@ function finishRun(code: number) {
       updated++
     }
     if (result) state.metrics.lastRunAt = nowIso()
+    else { metricsRetryAt = Date.now() + METRICS_RETRY_MS; appendLog(run, `[dashboard] stats run produced no results — next automatic attempt in ${METRICS_RETRY_MS / 60000} min`) }
     if (run.status === 'running') run.status = result ? 'done' : 'failed'
     run.summary = !result ? `agent exited (${code}) without writing results${lastWords ? ' — ' + lastWords : ''}` : `${followers !== null ? followers.toLocaleString() + ' followers' : 'followers unknown'} · ${updated} ${PLATFORM_META[run.platform].replyNoun}${updated === 1 ? '' : PLATFORM_META[run.platform].replyNoun === 'reply' ? 'ies' : 's'} measured${removed ? ` · ${removed} removed (deleted on ${PLATFORM_META[run.platform].label})` : ''}${hidden ? ` · ${hidden} hidden by platform filter` : ''}`.replace('replyies', 'replies')
   } else {
     const d = state.drafts.find(x => x.id === draftId)
     if (d) {
-      if (result?.posted) { d.status = 'posted'; d.postedAt = nowIso(); if (typeof result.replyUrl === 'string' && /^https?:/.test(result.replyUrl)) d.replyUrl = result.replyUrl }
+      if (result?.posted) {
+        d.status = 'posted'; d.postedAt = nowIso()
+        const url = [result.postUrl, result.replyUrl].find(u => typeof u === 'string' && /^https?:/.test(u)) as string | undefined
+        if (url) { d.replyUrl = url; if (d.kind === 'post') d.tweetUrl = url }
+        if (d.kind === 'post' && d.idea) consumeIdea(d.platform, d.idea)
+      }
       else if (d.status === 'posting') { d.status = 'failed'; d.error = result?.error ? String(result.error) : `agent exited (${code}) without confirming` }
-      run.summary = d.status === 'posted' ? `posted to ${d.author}` : `failed: ${d.error ?? 'stopped'}`
+      run.summary = d.status === 'posted' ? (d.kind === 'post' ? 'post published' : `posted to ${d.author}`) : `failed: ${d.error ?? 'stopped'}`
     }
     if (run.status === 'running') run.status = result?.posted ? 'done' : 'failed'
   }
   state.drafts.splice(300)
   save()
-  // continue the sweep with the next platform, or schedule the next auto sweep
-  if (run.type === 'scout' && run.status !== 'stopped' && scoutQueue.length) { startNextScout(); return }
-  if (run.type === 'metrics' && run.status !== 'stopped' && metricsQueue.length) { startNextMetrics(); return }
-  scoutQueue = []; metricsQueue = []
+  // continue the sweep with the next queued platform, or schedule the next auto sweep
+  if (run.status !== 'stopped' && queue.length) { startNext(); return }
+  queue = []
   if (state.mode === 'auto' && run.type === 'scout') scheduleNext()
 }
+// An ideas-inbox line is used up once a post written from it is actually published.
+function consumeIdea(p: Platform, idea: string) {
+  const key = idea.trim().toLowerCase()
+  const ideas = state.platforms[p].posts.ideas
+  const i = ideas.findIndex(x => x.trim().toLowerCase() === key || x.toLowerCase().includes(key) || key.includes(x.trim().toLowerCase()))
+  if (i >= 0) ideas.splice(i, 1)
+}
 
+function startNext(): Run | null {
+  const q = queue.shift(); if (!q) return null
+  try {
+    if (q.type === 'scout') return startRun(q.platform, 'scout', out => scoutPrompt(q.platform, out, state.mode === 'auto'))
+    if (q.type === 'metrics') return startRun(q.platform, 'metrics', out => metricsPrompt(q.platform, out))
+    return startRun(q.platform, 'compose', out => composePrompt(q.platform, out, q.publish ?? false, q.count ?? 1))
+  } catch { return null }
+}
 function startMetricsSweep(): Run {
   if (current) throw new Error('A run is already in progress.')
-  metricsQueue = PLATFORMS.filter(p => state.platforms[p].enabled && (account(p) || state.drafts.some(d => d.platform === p && d.status === 'posted')))
-  if (!metricsQueue.length) throw new Error('Nothing to measure yet — post a reply first (or set your account handle in config/browser-targets.json).')
-  return startNextMetrics()!
+  queue = PLATFORMS.filter(p => state.platforms[p].enabled && (account(p) || state.drafts.some(d => d.platform === p && d.status === 'posted'))).map(p => ({ type: 'metrics' as const, platform: p }))
+  if (!queue.length) throw new Error('Nothing to measure yet — post a reply first (or set your account handle in config/browser-targets.json).')
+  return startNext()!
 }
-function startNextMetrics(): Run | null {
-  const p = metricsQueue.shift(); if (!p) return null
-  try { return startRun(p, 'metrics', out => metricsPrompt(p, out)) } catch { return null }
-}
-
 function enabledPlatforms(): Platform[] { return PLATFORMS.filter(p => state.platforms[p].enabled) }
-function startSweep(): Run {
+function startSweep(platforms = enabledPlatforms()): Run {
   if (current) throw new Error('A run is already in progress.')
-  scoutQueue = enabledPlatforms()
-  if (!scoutQueue.length) throw new Error('No platform is enabled — turn one on in settings.')
-  return startNextScout()!
+  queue = platforms.filter(p => state.platforms[p].enabled).map(p => ({ type: 'scout' as const, platform: p }))
+  if (!queue.length) throw new Error('No platform is enabled — tick one in the header.')
+  return startNext()!
 }
-function startNextScout(): Run | null {
-  const p = scoutQueue.shift(); if (!p) return null
-  const post = state.mode === 'auto'
-  try { return startRun(p, 'scout', out => scoutPrompt(p, out, post)) } catch { return null }
+// Manual mode drafts posts.perRun posts per platform for the inbox; auto mode publishes one.
+function startCompose(platforms: Platform[], publish: boolean): Run {
+  if (current) throw new Error('A run is already in progress.')
+  const ps = platforms.filter(p => state.platforms[p].enabled && state.platforms[p].posts.enabled)
+  if (!ps.length) throw new Error('Original posts are off — enable them for a platform in Setup › Posts.')
+  queue = ps.map(p => ({ type: 'compose' as const, platform: p, publish, count: publish ? 1 : state.platforms[p].posts.perRun }))
+  return startNext()!
 }
 
 function stopRun(): boolean {
   if (!current) return false
-  scoutQueue = []; metricsQueue = []
+  queue = []
   current.run.status = 'stopped'; appendLog(current.run, '[dashboard] stopped by operator')
   if (current.draftId) { const d = state.drafts.find(x => x.id === current!.draftId); if (d && d.status === 'posting') d.status = 'pending' }
   const c = current
@@ -527,24 +765,55 @@ setInterval(() => {
 }, 5_000)
 setInterval(() => {
   const m = state.metrics
-  if (current || !m.intervalHours) return
+  if (current || !m.intervalHours || Date.now() < metricsRetryAt) return
   if (m.lastRunAt && Date.now() - new Date(m.lastRunAt).getTime() < m.intervalHours * 3_600_000) return
   if (!m.lastRunAt && !state.drafts.some(d => d.status === 'posted')) return   // nothing to measure yet
   try { startMetricsSweep() } catch { m.lastRunAt = nowIso(); save() }        // retry after the interval
 }, 60_000)
+
+// ── Post schedule ────────────────────────────────────────────────────────────
+// Each platform's posts.times are local "HH:MM" slots. In auto mode a slot that has passed within
+// the last 3 h (so a dashboard that was down overnight does not post at 4 am) and has not fired yet
+// triggers one published post. The slot is stamped before the run starts, so a failed run waits for
+// the next slot instead of retrying every tick. Switching to auto stamps "now" — only future slots fire.
+const SLOT_GRACE_MS = 3 * 3_600_000
+const slotTimes = (p: Platform, dayOffset: number, now: number): number[] => state.platforms[p].posts.times.map(t => { const m = t.match(/^(\d{1,2}):(\d{2})$/); if (!m) return NaN; const d = new Date(now); d.setDate(d.getDate() + dayOffset); d.setHours(+m[1]!, +m[2]!, 0, 0); return d.getTime() }).filter(Number.isFinite)
+const postsOn = (p: Platform) => state.platforms[p].enabled && state.platforms[p].posts.enabled && state.platforms[p].posts.times.length > 0
+function dueSlot(p: Platform, now = Date.now()): number | null {
+  if (!postsOn(p)) return null
+  const last = state.lastComposeAt[p] ? new Date(state.lastComposeAt[p]!).getTime() : 0
+  const due = [...slotTimes(p, 0, now), ...slotTimes(p, -1, now)].filter(ts => ts <= now && ts > last && now - ts <= SLOT_GRACE_MS)
+  return due.length ? Math.max(...due) : null
+}
+function nextSlot(p: Platform, now = Date.now()): string | null {
+  if (!postsOn(p)) return null
+  const next = [...slotTimes(p, 0, now), ...slotTimes(p, 1, now)].filter(ts => ts > now)
+  return next.length ? new Date(Math.min(...next)).toISOString() : null
+}
+setInterval(() => {
+  if (state.mode !== 'auto' || current) return
+  for (const p of PLATFORMS) {
+    if (dueSlot(p) === null) continue
+    state.lastComposeAt[p] = nowIso(); save()
+    try { startCompose([p], true) } catch {}
+    return
+  }
+}, 20_000)
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────
 async function snapshot() {
   const online = Object.fromEntries(await Promise.all(PLATFORMS.map(async p => [p, await cdpUp(cdpPort(p))])))
   return {
     now: nowIso(),
-    mode: state.mode, intervalMinutes: state.intervalMinutes, model: state.model,
-    platforms: Object.fromEntries(PLATFORMS.map(p => [p, { ...state.platforms[p], label: PLATFORM_META[p].label, maxChars: PLATFORM_META[p].maxChars, replyNoun: PLATFORM_META[p].replyNoun, homeLabel: PLATFORM_META[p].homeLabel, account: account(p), cdpPort: cdpPort(p), online: online[p] }])),
+    mode: state.mode, intervalMinutes: state.intervalMinutes, model: state.model, avoid: state.avoid,
+    platforms: Object.fromEntries(PLATFORMS.map(p => [p, { ...state.platforms[p], label: PLATFORM_META[p].label, maxChars: PLATFORM_META[p].maxChars, maxPostChars: PLATFORM_META[p].maxPostChars, replyNoun: PLATFORM_META[p].replyNoun, homeLabel: PLATFORM_META[p].homeLabel, account: account(p), cdpPort: cdpPort(p), online: online[p] }])),
     nextRunAt: state.nextRunAt,
-    running: current ? { id: current.run.id, platform: current.run.platform, type: current.run.type, startedAt: current.run.startedAt, log: current.run.log.slice(-80), queued: [...scoutQueue, ...metricsQueue], steps: current.run.steps ?? 0, lastActivityAt: current.run.lastActivityAt ?? null, launching: !current.proc, costUsd: current.run.costUsd ?? null, tokens: current.run.usage ? current.run.usage.input + current.run.usage.output + current.run.usage.cacheRead + current.run.usage.cacheWrite : 0 } : null,
+    nextPostAt: Object.fromEntries(PLATFORMS.map(p => [p, nextSlot(p)])),
+    running: current ? { id: current.run.id, platform: current.run.platform, type: current.run.type, startedAt: current.run.startedAt, log: current.run.log.slice(-80), queued: queue.map(q => ({ type: q.type, platform: q.platform })), steps: current.run.steps ?? 0, lastActivityAt: current.run.lastActivityAt ?? null, launching: !current.proc, costUsd: current.run.costUsd ?? null, tokens: current.run.usage ? current.run.usage.input + current.run.usage.output + current.run.usage.cacheRead + current.run.usage.cacheWrite : 0 } : null,
     drafts: state.drafts,
     runs: state.runs.slice(0, 20).map(r => ({ ...r, log: undefined })),
     memory: readMemory(),
+    context: listContext(),
     metrics: { lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours, model: state.metrics.model },
     health: { ...envDefault, activeModel: state.model || envDefault.model },
   }
@@ -553,10 +822,21 @@ async function snapshot() {
 function json(data: unknown, status = 200) { return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } }) }
 function fail(error: string, status = 400) { return json({ ok: false, error }, status) }
 const isPlatform = (v: unknown): v is Platform => PLATFORMS.includes(v as Platform)
+// Operator edits keep the agent's original wording so the diff can be fed back as style guidance.
+function setReply(d: Draft, reply: unknown) {
+  if (typeof reply !== 'string' || !reply.trim()) return
+  const v = reply.trim().slice(0, PLATFORM_META[d.platform].maxChars)
+  if (v === d.reply) return
+  d.originalReply ??= d.reply
+  d.reply = v
+}
 
+function originOk(req: Request): boolean {
+  const origin = req.headers.get('origin'); if (!origin) return true
+  try { const o = new URL(origin); return o.port === String(PORT) && (HOST !== '127.0.0.1' || ['127.0.0.1', 'localhost'].includes(o.hostname)) } catch { return false }
+}
 async function handleAction(req: Request): Promise<Response> {
-  const origin = req.headers.get('origin')
-  if (origin) { try { const o = new URL(origin); if (o.port !== String(PORT) || (HOST === '127.0.0.1' && !['127.0.0.1', 'localhost'].includes(o.hostname))) return fail('Origin rejected', 403) } catch { return fail('Origin rejected', 403) } }
+  if (!originOk(req)) return fail('Origin rejected', 403)
   let body: any; try { body = await req.json() } catch { return fail('Invalid JSON') }
   const a = String(body.action || '')
   try {
@@ -564,12 +844,15 @@ async function handleAction(req: Request): Promise<Response> {
       case 'set-mode': {
         const mode = body.mode === 'auto' ? 'auto' : 'manual'
         state.mode = mode
-        if (mode === 'auto') scheduleNext(current ? state.intervalMinutes * 60_000 : 0); else state.nextRunAt = null
+        if (mode === 'auto') { scheduleNext(current ? state.intervalMinutes * 60_000 : 0); for (const p of PLATFORMS) state.lastComposeAt[p] = nowIso() }
+        else state.nextRunAt = null
         save(); return json({ ok: true })
       }
       case 'save-settings': {
+        const prevInterval = state.intervalMinutes
         const n = Number(body.intervalMinutes); if (Number.isFinite(n) && n >= 5 && n <= 1440) state.intervalMinutes = Math.round(n)
         if (typeof body.model === 'string') state.model = body.model.trim().slice(0, 120)
+        if (typeof body.avoid === 'string') state.avoid = body.avoid.slice(0, 4000)
         const mh = Number(body.metricsIntervalHours); if (Number.isFinite(mh) && mh >= 0 && mh <= 168) state.metrics.intervalHours = mh
         if (typeof body.metricsModel === 'string') state.metrics.model = body.metricsModel.trim().slice(0, 120)
         if (body.platforms && typeof body.platforms === 'object') {
@@ -578,35 +861,41 @@ async function handleAction(req: Request): Promise<Response> {
             const cfg = state.platforms[p]
             if (typeof inc.enabled === 'boolean') cfg.enabled = inc.enabled
             const m = Number(inc.maxReplies); if (Number.isFinite(m) && m >= 1 && m <= 20) cfg.maxReplies = Math.round(m)
+            const am = Number(inc.autoMaxReplies); if (Number.isFinite(am) && am >= 1 && am <= 20) cfg.autoMaxReplies = Math.round(am)
             if (typeof inc.prompt === 'string' && inc.prompt.trim()) cfg.prompt = inc.prompt.trim().slice(0, 4000)
             if (inc.sources) {
               const list = (v: unknown) => Array.isArray(v) ? v.map(x => String(x).trim().replace(/^@/, '')).filter(Boolean).slice(0, 20) : []
               cfg.sources = { timeline: Boolean(inc.sources.timeline), keywords: list(inc.sources.keywords), accounts: list(inc.sources.accounts) }
             }
+            const ip = inc.posts
+            if (ip && typeof ip === 'object') {
+              const ps = cfg.posts
+              if (typeof ip.enabled === 'boolean') ps.enabled = ip.enabled
+              if (typeof ip.prompt === 'string' && ip.prompt.trim()) ps.prompt = ip.prompt.trim().slice(0, 4000)
+              if (typeof ip.topics === 'string') ps.topics = ip.topics.trim().slice(0, 4000)
+              if (Array.isArray(ip.ideas)) ps.ideas = ip.ideas.map((x: unknown) => String(x).trim()).filter(Boolean).slice(0, 100)
+              if (Array.isArray(ip.times)) ps.times = [...new Set(ip.times.map((x: unknown) => String(x).trim()).filter((x: string) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(x)).map((x: string) => x.padStart(5, '0')))].sort().slice(0, 12)
+              const n = Number(ip.perRun); if (Number.isFinite(n) && n >= 1 && n <= 10) ps.perRun = Math.round(n)
+            }
           }
         }
-        if (state.mode === 'auto' && state.nextRunAt) { const last = state.runs.find(r => r.type === 'scout')?.startedAt; scheduleNext(Math.max(0, (last ? new Date(last).getTime() : Date.now()) + state.intervalMinutes * 60_000 - Date.now())) }
+        // only an interval change moves the next sweep (autosave fires on every keystroke — it must not keep pushing it out)
+        if (state.mode === 'auto' && state.nextRunAt && state.intervalMinutes !== prevInterval) { const last = state.runs.find(r => r.type === 'scout')?.startedAt; scheduleNext(Math.max(0, (last ? new Date(last).getTime() : Date.now()) + state.intervalMinutes * 60_000 - Date.now())) }
         save(); return json({ ok: true })
       }
-      case 'run-now': {
-        if (isPlatform(body.platform)) {
-          if (current) return fail('A run is already in progress.', 409)
-          const p = body.platform; scoutQueue = []
-          const run = startRun(p, 'scout', out => scoutPrompt(p, out, state.mode === 'auto')); return json({ ok: true, runId: run.id })
-        }
-        const run = startSweep(); return json({ ok: true, runId: run.id })
-      }
+      case 'run-now': { const run = startSweep(isPlatform(body.platform) ? [body.platform] : undefined); return json({ ok: true, runId: run.id }) }
+      case 'compose-now': { const run = startCompose(isPlatform(body.platform) ? [body.platform] : PLATFORMS, state.mode === 'auto'); return json({ ok: true, runId: run.id }) }
       case 'stop': return stopRun() ? json({ ok: true }) : fail('Nothing is running')
       case 'draft-update': {
         const d = state.drafts.find(x => x.id === body.id); if (!d) return fail('Unknown draft', 404)
-        if (typeof body.reply === 'string' && body.reply.trim()) d.reply = body.reply.trim().slice(0, PLATFORM_META[d.platform].maxChars)
+        setReply(d, body.reply)
         save(); return json({ ok: true })
       }
       case 'draft-reject': { const d = state.drafts.find(x => x.id === body.id); if (!d) return fail('Unknown draft', 404); d.status = 'rejected'; save(); return json({ ok: true }) }
       case 'draft-approve': {
         const d = state.drafts.find(x => x.id === body.id); if (!d) return fail('Unknown draft', 404)
         if (d.status !== 'pending' && d.status !== 'failed') return fail('Draft is not pending')
-        if (typeof body.reply === 'string' && body.reply.trim()) d.reply = body.reply.trim().slice(0, PLATFORM_META[d.platform].maxChars)
+        setReply(d, body.reply)
         if (current) return fail('Wait for the current run to finish', 409)
         d.status = 'posting'; d.error = undefined
         const run = startRun(d.platform, 'post', out => postPrompt(d, out), d.id); save()
@@ -614,6 +903,7 @@ async function handleAction(req: Request): Promise<Response> {
       }
       case 'refresh-stats': { const run = startMetricsSweep(); return json({ ok: true, runId: run.id }) }
       case 'save-memory': { if (typeof body.text !== 'string') return fail('Missing text'); writeMemory(body.text.slice(0, 40000)); return json({ ok: true }) }
+      case 'context-delete': { const name = safeName(String(body.name || '')); const fp = join(CONTEXT_DIR, name); if (!name || !existsSync(fp)) return fail('Unknown file', 404); unlinkSync(fp); return json({ ok: true }) }
       case 'run-log': { const r = state.runs.find(x => x.id === body.id); return r ? json({ ok: true, log: r.log }) : fail('Unknown run', 404) }
       default: return fail('Unknown action')
     }
@@ -621,22 +911,26 @@ async function handleAction(req: Request): Promise<Response> {
 }
 
 function statsPayload() {
-  const posted = state.drafts.filter(d => d.status === 'posted').map(d => ({ id: d.id, platform: d.platform, author: d.author, reply: d.reply, tweetText: d.tweetText, tweetUrl: d.tweetUrl, replyUrl: d.replyUrl ?? null, postedAt: d.postedAt ?? d.createdAt, metrics: state.metrics.replies[d.id] ?? null }))
-  return { now: nowIso(), platforms: Object.fromEntries(PLATFORMS.map(p => [p, { label: PLATFORM_META[p].label, replyNoun: PLATFORM_META[p].replyNoun, enabled: state.platforms[p].enabled, account: account(p) }])), snapshots: state.metrics.snapshots, posted, costs: state.costs, lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours, model: state.metrics.model || state.model || envDefault.model, running: current ? { type: current.run.type, platform: current.run.platform, startedAt: current.run.startedAt, queued: [...metricsQueue] } : null, counts: { drafted: state.drafts.length, rejected: state.drafts.filter(d => d.status === 'rejected').length, failed: state.drafts.filter(d => d.status === 'failed').length, deleted: state.drafts.filter(d => d.status === 'deleted').length } }
+  const posted = state.drafts.filter(d => d.status === 'posted').map(d => ({ id: d.id, kind: d.kind ?? 'reply', platform: d.platform, author: d.author, reply: d.reply, tweetText: d.tweetText, tweetUrl: d.tweetUrl, replyUrl: d.replyUrl ?? null, postedAt: d.postedAt ?? d.createdAt, metrics: state.metrics.replies[d.id] ?? null }))
+  return { now: nowIso(), platforms: Object.fromEntries(PLATFORMS.map(p => [p, { label: PLATFORM_META[p].label, replyNoun: PLATFORM_META[p].replyNoun, enabled: state.platforms[p].enabled, account: account(p) }])), snapshots: state.metrics.snapshots, posted, costs: state.costs, lastRunAt: state.metrics.lastRunAt, intervalHours: state.metrics.intervalHours, model: state.metrics.model || state.model || envDefault.model, running: current ? { type: current.run.type, platform: current.run.platform, startedAt: current.run.startedAt, queued: queue.filter(q => q.type === 'metrics').map(q => q.platform) } : null, counts: { drafted: state.drafts.length, rejected: state.drafts.filter(d => d.status === 'rejected').length, failed: state.drafts.filter(d => d.status === 'failed').length, deleted: state.drafts.filter(d => d.status === 'deleted').length } }
 }
 const INDEX = join(import.meta.dir, 'index.html')
-const STATS = join(import.meta.dir, 'stats.html')
 Bun.serve({
   hostname: HOST, port: PORT,
   async fetch(req) {
     const url = new URL(req.url)
     if (req.method === 'GET' && url.pathname === '/api/snapshot') return json(await snapshot())
     if (req.method === 'POST' && url.pathname === '/api/action') return handleAction(req)
+    if (req.method === 'POST' && url.pathname === '/api/upload') return handleUpload(req)
+    if (req.method === 'GET' && url.pathname.startsWith('/api/context/')) {
+      const name = safeName(decodeURIComponent(url.pathname.slice('/api/context/'.length))); const fp = join(CONTEXT_DIR, name)
+      return name && existsSync(fp) ? new Response(Bun.file(fp), { headers: { 'Content-Disposition': `inline; filename="${name}"`, 'Cache-Control': 'no-store' } }) : new Response('Not found', { status: 404 })
+    }
     if (req.method === 'GET' && url.pathname === '/api/stats') return json(statsPayload())
     if (req.method === 'GET' && url.pathname === '/') return new Response(Bun.file(INDEX), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } })
-    if (req.method === 'GET' && url.pathname === '/stats') return new Response(Bun.file(STATS), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } })
+    if (req.method === 'GET' && url.pathname === '/stats') return Response.redirect('/#stats', 302)   // old bookmark → stats page of the app
     return new Response('Not found', { status: 404 })
   },
 })
-console.log(`Reply Bot dashboard: http://${HOST}:${PORT}  (mode: ${state.mode}, platforms: ${enabledPlatforms().join(', ') || 'none enabled'}, memory: ${MEMORY_PATH})`)
+console.log(`Reply Bot dashboard: http://${HOST}:${PORT}  (mode: ${state.mode}, platforms: ${enabledPlatforms().join(', ') || 'none enabled'}, memory: ${MEMORY_PATH}, context files: ${listContext().length})`)
 if (state.mode === 'auto' && state.nextRunAt && new Date(state.nextRunAt).getTime() < Date.now()) console.log('Auto mode: a sweep was due while the dashboard was down — starting it now.')

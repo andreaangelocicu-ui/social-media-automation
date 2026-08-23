@@ -38,9 +38,10 @@ bun run setup-chrome --target linkedin   # log into linkedin.com
 
 | Thing | Location | Notes |
 |---|---|---|
-| Mode, interval, prompts, sources, model | `dashboard/state.json` | restored on restart; an overdue auto sweep starts immediately |
+| Mode, interval, voices, sources, post schedule & ideas, don'ts, model | `dashboard/state.json` | restored on restart; an overdue auto sweep starts immediately, post slots missed by more than 3 h are skipped |
 | Review queue, history, recent runs | `dashboard/state.json` | |
 | Agent memory (lessons, notes) | `persona/memory.md` | editable in the dashboard; agent appends after every run |
+| Context library (uploaded bio, docs, photos) | `persona/context/` | uploaded from the dashboard; every scout run reads it |
 | Dedup log (every reply/comment made) | `persona/operation-log.json` | checked before every candidate post |
 | Run artifacts | `dashboard/runs/*.json` | pruned after 14 days |
 | Chrome profiles / logins | `~/Library/Application Support/locoagent-chrome-profile*` | |
