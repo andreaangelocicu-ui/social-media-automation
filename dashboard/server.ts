@@ -579,6 +579,9 @@ let current: { run: Run; proc: ReturnType<typeof Bun.spawn> | null; outFile: str
 // Runs are one platform at a time; a sweep queues one item per platform and finishRun starts the next.
 type QueueItem = { type: 'scout' | 'metrics' | 'compose'; platform: Platform; publish?: boolean; count?: number }
 let queue: QueueItem[] = []
+// High-level operation queue: operations waiting to be started (when current finishes, we dequeue the next operation)
+type Operation = { type: 'sweep'; platforms?: Platform[] } | { type: 'compose'; platforms: Platform[]; publish: boolean } | { type: 'metrics' }
+let operationQueue: Operation[] = []
 const METRICS_RETRY_MS = 60 * 60_000
 let metricsRetryAt = 0            // a failed stats run backs off instead of retrying every minute
 
@@ -712,6 +715,21 @@ function finishRun(code: number) {
   if (run.status !== 'stopped' && queue.length) { startNext(); return }
   queue = []
   if (state.mode === 'auto' && run.type === 'scout') scheduleNext()
+  // process the next queued operation (sweep, compose, or metrics)
+  processNextOperation()
+}
+
+function processNextOperation() {
+  if (current || !operationQueue.length) return
+  const op = operationQueue.shift()
+  if (!op) return
+  try {
+    if (op.type === 'sweep') startSweep(op.platforms)
+    else if (op.type === 'compose') startCompose(op.platforms, op.publish)
+    else if (op.type === 'metrics') startMetricsSweep()
+  } catch (e) {
+    appendLog({ id: 'queue', platform: 'x', type: 'scout', mode: state.mode, startedAt: nowIso(), status: 'failed', log: [(e as Error).message] } as Run, `[queue] failed to start queued operation: ${(e as Error).message}`)
+  }
 }
 // An ideas-inbox line is used up once a post written from it is actually published.
 function consumeIdea(p: Platform, idea: string) {
@@ -730,21 +748,31 @@ function startNext(): Run | null {
   } catch { return null }
 }
 function startMetricsSweep(): Run {
-  if (current) throw new Error('A run is already in progress.')
+  if (current) {
+    operationQueue.push({ type: 'metrics' })
+    throw new Error('Queued. Will run after current operation finishes.')
+  }
   queue = PLATFORMS.filter(p => state.platforms[p].enabled && (account(p) || state.drafts.some(d => d.platform === p && d.status === 'posted'))).map(p => ({ type: 'metrics' as const, platform: p }))
   if (!queue.length) throw new Error('Nothing to measure yet — post a reply first (or set your account handle in config/browser-targets.json).')
   return startNext()!
 }
 function enabledPlatforms(): Platform[] { return PLATFORMS.filter(p => state.platforms[p].enabled) }
 function startSweep(platforms = enabledPlatforms()): Run {
-  if (current) throw new Error('A run is already in progress.')
+  if (current) {
+    operationQueue.push({ type: 'sweep', platforms })
+    throw new Error('Queued. Will run after current operation finishes.')
+  }
   queue = platforms.filter(p => state.platforms[p].enabled).map(p => ({ type: 'scout' as const, platform: p }))
   if (!queue.length) throw new Error('No platform is enabled — tick one in the header.')
   return startNext()!
 }
 // Manual mode drafts posts.perRun posts per platform for the inbox; auto mode publishes one.
 function startCompose(platforms: Platform[], publish: boolean): Run {
-  if (current) throw new Error('A run is already in progress.')
+  if (current) {
+    const ps = platforms.filter(p => state.platforms[p].enabled && state.platforms[p].posts.enabled)
+    if (ps.length) operationQueue.push({ type: 'compose', platforms: ps, publish })
+    throw new Error(ps.length ? 'Queued. Will run after current operation finishes.' : 'Original posts are off — enable them for a platform in Setup › Posts.')
+  }
   const ps = platforms.filter(p => state.platforms[p].enabled && state.platforms[p].posts.enabled)
   if (!ps.length) throw new Error('Original posts are off — enable them for a platform in Setup › Posts.')
   queue = ps.map(p => ({ type: 'compose' as const, platform: p, publish, count: publish ? 1 : state.platforms[p].posts.perRun }))
@@ -889,8 +917,24 @@ async function handleAction(req: Request): Promise<Response> {
         if (state.mode === 'auto' && state.nextRunAt && state.intervalMinutes !== prevInterval) { const last = state.runs.find(r => r.type === 'scout')?.startedAt; scheduleNext(Math.max(0, (last ? new Date(last).getTime() : Date.now()) + state.intervalMinutes * 60_000 - Date.now())) }
         save(); return json({ ok: true })
       }
-      case 'run-now': { const run = startSweep(isPlatform(body.platform) ? [body.platform] : undefined); return json({ ok: true, runId: run.id }) }
-      case 'compose-now': { const run = startCompose(isPlatform(body.platform) ? [body.platform] : PLATFORMS, state.mode === 'auto'); return json({ ok: true, runId: run.id }) }
+      case 'run-now': {
+        try {
+          const run = startSweep(isPlatform(body.platform) ? [body.platform] : undefined)
+          return json({ ok: true, runId: run.id })
+        } catch (e) {
+          if ((e as Error).message?.includes('Queued')) return json({ ok: true, queued: true, message: (e as Error).message })
+          throw e
+        }
+      }
+      case 'compose-now': {
+        try {
+          const run = startCompose(isPlatform(body.platform) ? [body.platform] : PLATFORMS, state.mode === 'auto')
+          return json({ ok: true, runId: run.id })
+        } catch (e) {
+          if ((e as Error).message?.includes('Queued')) return json({ ok: true, queued: true, message: (e as Error).message })
+          throw e
+        }
+      }
       case 'stop': return stopRun() ? json({ ok: true }) : fail('Nothing is running')
       case 'draft-update': {
         const d = state.drafts.find(x => x.id === body.id); if (!d) return fail('Unknown draft', 404)
