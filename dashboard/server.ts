@@ -372,7 +372,9 @@ function scoutPrompt(p: Platform, outFile: string, post: boolean): string {
 
 ${platformGuide(p)}
 
-GOAL: find up to ${limit} posts worth ${noun === 'reply' ? 'replying' : 'commenting'} on, draft a ${noun} for each${post ? `, then post the ${plural}. HARD CAP: post at most ${limit} ${plural} in this run` : ` (DO NOT post anything — draft only)`}.
+GOAL: find exactly ${limit} posts worth ${noun === 'reply' ? 'replying' : 'commenting'} on, draft a ${noun} for each${post ? `, then post the ${plural}. HARD CAP: post at most ${limit} ${plural} in this run — STOP IMMEDIATELY after you have posted exactly ${limit}` : ` (DO NOT post anything — draft only). Collect exactly ${limit} and stop.`}.
+
+⚠️ The dashboard will also cap the output to ${limit}${post ? ` posted ${plural}` : ` ${plural}`}, but you should respect this limit yourself and stop searching once you reach it.
 
 WHERE TO LOOK:
 ${sources.join('\n') || `- The ${meta.homeLabel.toLowerCase()}.`}
@@ -637,13 +639,17 @@ function finishRun(code: number) {
   if (run.type === 'scout') {
     const found = Array.isArray(result?.drafts) ? result.drafts : []
     const known = new Set(state.drafts.filter(d => d.kind !== 'post').map(d => d.tweetUrl))
+    const cfg = state.platforms[run.platform]
+    const limit = run.mode === 'auto' ? cfg.autoMaxReplies : cfg.maxReplies
     let added = 0
     for (const f of found) {
+      if (added >= limit) break
       if (!f?.tweetUrl || !f?.reply || known.has(f.tweetUrl)) continue
       state.drafts.unshift({ id: uid(), kind: 'reply', platform: run.platform, tweetUrl: String(f.tweetUrl), author: String(f.author ?? '').replace(/^@/, ''), tweetText: String(f.tweetText ?? ''), reply: String(f.reply), status: f.posted ? 'posted' : f.error ? 'failed' : 'pending', createdAt: nowIso(), postedAt: f.posted ? nowIso() : undefined, error: f.error ? String(f.error) : undefined, replyUrl: typeof f.replyUrl === 'string' && /^https?:/.test(f.replyUrl) ? f.replyUrl : undefined })
       added++
     }
     run.draftsFound = added
+    if (added < found.length) appendLog(run, `[dashboard] capped ${found.length} drafts to limit of ${limit}`)
     if (Array.isArray(result?.memory)) appendMemory(run.platform, result.memory)
     if (run.status === 'running') run.status = code === 0 || result ? 'done' : 'failed'
     const noun = PLATFORM_META[run.platform].replyNoun
