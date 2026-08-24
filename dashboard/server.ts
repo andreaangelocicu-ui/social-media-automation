@@ -325,6 +325,59 @@ function pollTranscript() {
 }
 setInterval(pollTranscript, 1500)
 
+// Monitor for manual CLI runs and add them to the dashboard
+let trackedSessions = new Map<string, { path: string; size: number; staleCount: number }>()
+setInterval(() => {
+  if (!existsSync(SESSION_DIR)) return
+  try {
+    const files = readdirSync(SESSION_DIR).filter(f => f.endsWith('.jsonl')).sort((a, b) => b.localeCompare(a))
+    const activeFiles = new Set(files.slice(0, 5))
+
+    // Check for new/active sessions
+    for (const f of files.slice(0, 5)) {
+      const path = join(SESSION_DIR, f)
+      const st = statSync(path)
+      const isActive = Date.now() - st.mtimeMs < 60_000 // written to within last 60s
+      if (!isActive) continue
+
+      const sessionId = f.replace('.jsonl', '')
+      const existing = state.runs.find(r => r.id === sessionId)
+      if (!existing && !trackedSessions.has(f)) {
+        trackedSessions.set(f, { path, size: st.size, staleCount: 0 })
+        // Create a virtual run for this manual session
+        const run: Run = { id: sessionId, platform: 'x', type: 'scout', mode: state.mode, startedAt: new Date(st.birthtimeMs).toISOString(), status: 'running', log: ['[dashboard] detected manual CLI run'] }
+        state.runs.unshift(run)
+        save()
+        tailer = { file: path, offset: 0, carry: '' }
+      } else if (trackedSessions.has(f)) {
+        // Update tracked session size
+        const tracked = trackedSessions.get(f)!
+        tracked.size = st.size
+        tracked.staleCount = 0
+      }
+    }
+
+    // Mark stale sessions as finished
+    for (const [f, tracked] of trackedSessions.entries()) {
+      if (!activeFiles.has(f)) {
+        tracked.staleCount++
+        if (tracked.staleCount >= 3) {
+          // Session hasn't been updated in 3 checks (6+ seconds) — mark as done
+          const sessionId = f.replace('.jsonl', '')
+          const run = state.runs.find(r => r.id === sessionId)
+          if (run && run.status === 'running') {
+            run.status = 'done'
+            run.endedAt = nowIso()
+            run.summary = 'manual CLI run completed'
+          }
+          trackedSessions.delete(f)
+          save()
+        }
+      }
+    }
+  } catch {}
+}, 2000)
+
 function pruneRunFiles() {
   try { for (const f of readdirSync(RUNS_DIR)) { const fp = join(RUNS_DIR, f); if (Date.now() - statSync(fp).mtimeMs > RUN_FILE_RETENTION_MS) unlinkSync(fp) } } catch {}
 }
