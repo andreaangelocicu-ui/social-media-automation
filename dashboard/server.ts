@@ -330,7 +330,7 @@ let trackedSessions = new Map<string, { path: string; size: number; staleCount: 
 setInterval(() => {
   if (!existsSync(SESSION_DIR)) return
   try {
-    const files = readdirSync(SESSION_DIR).filter(f => f.endsWith('.jsonl')).sort((a, b) => b.localeCompare(a))
+    const files = readdirSync(SESSION_DIR).filter(f => f.endsWith('.jsonl')).map(f => ({ f, mtime: statSync(join(SESSION_DIR, f)).mtimeMs })).sort((a, b) => b.mtime - a.mtime).map(x => x.f)
     const activeFiles = new Set(files.slice(0, 5))
 
     // Check for new/active sessions
